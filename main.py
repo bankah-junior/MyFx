@@ -93,73 +93,21 @@ def main():
     """Main application entry point"""
     page = setup_navigation()
     
-    # Placeholder pages - will be built in next phase
     if page == "🏠 Dashboard":
-        st.title("Dashboard")
-        st.info("Dashboard will be implemented in Phase 2")
-        
-        from services.account_service import AccountService
-        accounts = AccountService.get_all_accounts()
-        
-        if accounts:
-            col1, col2, col3 = st.columns(3)
-            with col1:
-                st.metric("Total Accounts", len(accounts))
-            with col2:
-                total_balance = sum(a.balance for a in accounts)
-                st.metric("Total Balance", f"${total_balance:,.2f}")
-            with col3:
-                total_equity = sum(a.equity for a in accounts)
-                st.metric("Total Equity", f"${total_equity:,.2f}")
-        else:
-            st.warning("No accounts connected. Add an account to get started.")
+        from ui.pages.dashboard import main as dashboard_main
+        dashboard_main()
     
     elif page == "💼 Accounts":
-        st.title("Account Management")
-        st.info("Account management will be fully implemented in Phase 1.5")
-        
-        with st.expander("➕ Add New Account", expanded=True):
-            col1, col2 = st.columns(2)
-            with col1:
-                broker_id = st.text_input("Broker ID", value="XTB")
-                account_number = st.text_input("MT5 Account Number")
-            with col2:
-                server = st.text_input("MT5 Server", value="XTBGlobal-Demo")
-                login = st.number_input("MT5 Login", min_value=1)
-            
-            col3, col4 = st.columns(2)
-            with col3:
-                password = st.text_input("MT5 Password", type="password")
-            with col4:
-                st.write("")  # Spacing
-            
-            if st.button("Connect Account", type="primary"):
-                st.info("Account connection will be implemented in Phase 1.5")
-        
-        st.subheader("Connected Accounts")
-        from services.account_service import AccountService
-        accounts = AccountService.get_all_accounts()
-        
-        if accounts:
-            for account in accounts:
-                col1, col2, col3 = st.columns([2, 1, 1])
-                with col1:
-                    st.write(f"**{account.account_number}** - {account.server}")
-                with col2:
-                    st.write(f"${account.balance:,.2f}")
-                with col3:
-                    if st.button("Remove", key=f"remove_{account.id}"):
-                        st.info("Remove functionality coming soon")
-        else:
-            st.info("No accounts added yet. Add your first account above!")
+        from ui.pages.accounts import main as accounts_main
+        accounts_main()
     
     elif page == "📊 Trades":
-        st.title("Trade History")
-        st.info("Trade history and filtering will be implemented in Phase 2")
+        from ui.pages.trades import main as trades_main
+        trades_main()
     
     elif page == "📈 Analysis":
-        st.title("Technical Analysis")
-        st.info("Technical analysis with indicators will be implemented in Phase 2")
+        from ui.pages.analysis import main as analysis_main
+        analysis_main()
     
     elif page == "🎯 Signals":
         st.title("Trading Signals")
