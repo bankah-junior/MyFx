@@ -110,8 +110,8 @@ def main():
         analysis_main()
     
     elif page == "🎯 Signals":
-        st.title("Trading Signals")
-        st.info("Signal generation will be implemented in Phase 2")
+        from ui.pages.signals import main as signals_main
+        signals_main()
     
     elif page == "⚡ Execution":
         st.title("Order Execution")
