@@ -7,6 +7,7 @@ from core.account import Trade, TradeRepository
 from core.mt5_client import mt5_client
 from utils.logging import setup_logging
 import time
+import pandas as pd
 
 logger = setup_logging(__name__)
 
@@ -112,11 +113,16 @@ class TradeService:
         if symbol:
             trades = [t for t in trades if t.symbol == symbol]
         
+        # Convert date filters to datetime for comparison
         if date_from:
-            trades = [t for t in trades if t.open_time >= date_from]
+            # Parse string dates from trade objects for comparison
+            date_from_dt = pd.Timestamp(date_from).to_pydatetime()
+            trades = [t for t in trades if pd.Timestamp(t.open_time).to_pydatetime() >= date_from_dt]
         
         if date_to:
-            trades = [t for t in trades if t.open_time <= date_to]
+            # Parse string dates from trade objects for comparison
+            date_to_dt = pd.Timestamp(date_to).to_pydatetime()
+            trades = [t for t in trades if pd.Timestamp(t.open_time).to_pydatetime() <= date_to_dt]
         
         if min_profit is not None:
             trades = [t for t in trades if t.profit >= min_profit]

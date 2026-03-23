@@ -17,6 +17,7 @@ class DatabaseManager:
         self.db_path = db_path
         self.connection: Optional[sqlite3.Connection] = None
         self._ensure_db_exists()
+        self.initialize_schema()
     
     def _ensure_db_exists(self) -> None:
         """Create database file if it doesn't exist"""
@@ -58,6 +59,8 @@ class DatabaseManager:
             margin REAL DEFAULT 0.0,
             margin_free REAL DEFAULT 0.0,
             leverage INTEGER DEFAULT 100,
+            login INTEGER,
+            password_encrypted TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             last_sync TIMESTAMP
         );
@@ -132,7 +135,33 @@ class DatabaseManager:
         ON orders(account_id, status);
         """
         self.execute_script(schema)
+        self.run_migrations()
         logger.info("Database schema initialized")
+    
+    def run_migrations(self) -> None:
+        """Run database migrations to add new columns if needed"""
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            
+            # Check if login and password_encrypted columns exist in accounts table
+            cursor.execute("PRAGMA table_info(accounts)")
+            columns = [row[1] for row in cursor.fetchall()]
+            
+            if 'login' not in columns:
+                try:
+                    cursor.execute("ALTER TABLE accounts ADD COLUMN login INTEGER")
+                    logger.info("Added 'login' column to accounts table")
+                except Exception as e:
+                    if "duplicate column name" not in str(e).lower():
+                        logger.error(f"Failed to add login column: {e}")
+            
+            if 'password_encrypted' not in columns:
+                try:
+                    cursor.execute("ALTER TABLE accounts ADD COLUMN password_encrypted TEXT")
+                    logger.info("Added 'password_encrypted' column to accounts table")
+                except Exception as e:
+                    if "duplicate column name" not in str(e).lower():
+                        logger.error(f"Failed to add password_encrypted column: {e}")
 
 # Global database manager
 db_manager = DatabaseManager()

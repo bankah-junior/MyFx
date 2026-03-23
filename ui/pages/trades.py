@@ -72,11 +72,25 @@ def format_trade_dataframe(trades):
     
     data = []
     for trade in trades:
+        # Convert string dates to datetime for formatting
+        open_time_str = trade.open_time
+        if isinstance(open_time_str, str):
+            open_time = pd.Timestamp(open_time_str).strftime("%Y-%m-%d %H:%M")
+        else:
+            open_time = open_time_str.strftime("%Y-%m-%d %H:%M")
+        
+        close_time_str = "Open"
+        if trade.close_time:
+            if isinstance(trade.close_time, str):
+                close_time_str = pd.Timestamp(trade.close_time).strftime("%Y-%m-%d %H:%M")
+            else:
+                close_time_str = trade.close_time.strftime("%Y-%m-%d %H:%M")
+        
         data.append({
             "Symbol": trade.symbol,
             "Direction": trade.direction,
-            "Open Time": trade.open_time.strftime("%Y-%m-%d %H:%M"),
-            "Close Time": trade.close_time.strftime("%Y-%m-%d %H:%M") if trade.close_time else "Open",
+            "Open Time": open_time,
+            "Close Time": close_time_str,
             "Open Price": f"{trade.open_price:.5f}",
             "Close Price": f"{trade.close_price:.5f}" if trade.close_price else "-",
             "Volume": f"{trade.volume:.2f}",
@@ -187,7 +201,7 @@ def render_symbol_breakdown(trades):
         })
     
     df_symbols = pd.DataFrame(symbol_stats)
-    st.dataframe(df_symbols, use_container_width=True, hide_index=True)
+    st.dataframe(df_symbols, width='stretch', hide_index=True)
 
 def main():
     """Trade History page"""
@@ -244,7 +258,7 @@ def main():
     
     if trades:
         df = format_trade_dataframe(trades)
-        st.dataframe(df, use_container_width=True, hide_index=True)
+        st.dataframe(df, width='stretch', hide_index=True)
         
         # Export option
         csv = df.to_csv(index=False)

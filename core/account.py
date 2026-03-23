@@ -23,6 +23,8 @@ class Account:
     margin: float = 0.0
     margin_free: float = 0.0
     leverage: int = 100
+    login: Optional[int] = None
+    password_encrypted: Optional[str] = None  # Encrypted password
     created_at: Optional[datetime] = None
     last_sync: Optional[datetime] = None
     
@@ -33,11 +35,12 @@ class Account:
             try:
                 cursor.execute("""
                     INSERT INTO accounts 
-                    (broker_id, account_number, server, status, balance, equity, margin, margin_free, leverage)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (broker_id, account_number, server, status, balance, equity, margin, margin_free, leverage, login, password_encrypted)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     self.broker_id, self.account_number, self.server,
-                    self.status, self.balance, self.equity, self.margin, self.margin_free, self.leverage
+                    self.status, self.balance, self.equity, self.margin, self.margin_free, self.leverage,
+                    self.login, self.password_encrypted
                 ))
                 self.id = cursor.lastrowid
                 logger.info(f"Account {self.account_number} saved with id {self.id}")
@@ -154,6 +157,8 @@ class AccountRepository:
                 margin=row['margin'],
                 margin_free=row['margin_free'],
                 leverage=row['leverage'],
+                login=row['login'],
+                password_encrypted=row['password_encrypted'],
             )
     
     @staticmethod
@@ -176,6 +181,8 @@ class AccountRepository:
                     margin=row['margin'],
                     margin_free=row['margin_free'],
                     leverage=row['leverage'],
+                    login=row['login'],
+                    password_encrypted=row['password_encrypted'],
                 )
                 for row in rows
             ]
@@ -201,6 +208,8 @@ class AccountRepository:
                 margin=row['margin'],
                 margin_free=row['margin_free'],
                 leverage=row['leverage'],
+                login=row['login'],
+                password_encrypted=row['password_encrypted'],
             )
 
 class TradeRepository:

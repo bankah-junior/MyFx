@@ -24,7 +24,7 @@ def test_account_retrieval():
     
     try:
         accounts = AccountRepository.get_all()
-        print(f"✓ Retrieved {len(accounts)} account(s)")
+        print(f"[OK] Retrieved {len(accounts)} account(s)")
         
         for account in accounts:
             print(f"\n  Account: {account.account_number}")
@@ -38,7 +38,7 @@ def test_account_retrieval():
         
         return True
     except Exception as e:
-        print(f"✗ Error retrieving accounts: {e}")
+        print(f"[FAIL] Error retrieving accounts: {e}")
         return False
 
 def test_account_creation():

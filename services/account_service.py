@@ -5,6 +5,7 @@ from typing import Optional, List, Dict, Any
 from core.mt5_client import mt5_client
 from core.account import Account, AccountRepository
 from utils.logging import setup_logging
+from utils.encryption import CredentialManager
 
 logger = setup_logging(__name__)
 
@@ -13,7 +14,7 @@ class AccountService:
     
     @staticmethod
     def add_account(broker_id: str, account_number: str, server: str, 
-                   login: int, password: str) -> Optional[Account]:
+                   login: int, password: str, save_credentials: bool = False) -> Optional[Account]:
         """
         Add a new trading account
         
@@ -23,6 +24,7 @@ class AccountService:
             server: MT5 server address
             login: MT5 login
             password: MT5 password
+            save_credentials: Whether to save credentials for later use
         
         Returns:
             Account object if successful, None otherwise
@@ -39,11 +41,22 @@ class AccountService:
             mt5_client.shutdown()
             return None
         
+        # Encrypt password if saving credentials
+        encrypted_password = None
+        if save_credentials:
+            try:
+                encrypted_password = CredentialManager.encrypt_password(password)
+            except Exception as e:
+                logger.error(f"Failed to encrypt password: {e}")
+                # Still create account, just won't save credentials
+        
         # Create and save account
         account = Account(
             broker_id=broker_id,
             account_number=account_number,
             server=server,
+            login=login if save_credentials else None,
+            password_encrypted=encrypted_password,
             balance=account_info.get("balance", 0),
             equity=account_info.get("equity", 0),
             margin=account_info.get("margin", 0),
@@ -55,6 +68,8 @@ class AccountService:
         try:
             account.save()
             logger.info(f"Account {account_number} added successfully")
+            if save_credentials:
+                logger.info(f"Credentials saved for account {account_number}")
             mt5_client.shutdown()
             return account
         except Exception as e:
@@ -109,6 +124,30 @@ class AccountService:
     def get_all_accounts() -> List[Account]:
         """Get all accounts"""
         return AccountRepository.get_all()
+    
+    @staticmethod
+    def get_credentials(account_id: int) -> Optional[Dict[str, Any]]:
+        """Get decrypted credentials for an account"""
+        account = AccountRepository.get_by_id(account_id)
+        if not account or not account.password_encrypted or not account.login:
+            return None
+        
+        try:
+            password = CredentialManager.decrypt_password(account.password_encrypted)
+            return {
+                "login": account.login,
+                "password": password,
+                "server": account.server
+            }
+        except Exception as e:
+            logger.error(f"Failed to decrypt credentials for account {account_id}: {e}")
+            return None
+    
+    @staticmethod
+    def has_saved_credentials(account_id: int) -> bool:
+        """Check if account has saved credentials"""
+        account = AccountRepository.get_by_id(account_id)
+        return bool(account and account.password_encrypted and account.login)
     
     @staticmethod
     def get_account_stats(account_id: int) -> Dict[str, Any]:

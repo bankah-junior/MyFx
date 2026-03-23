@@ -14,16 +14,18 @@ def create_equity_curve(trades):
     if not trades or len(trades) < 1:
         return None
     
-    # Sort trades by open time
-    sorted_trades = sorted(trades, key=lambda x: x.open_time)
+    # Sort trades by open time, converting strings to datetime for sorting
+    sorted_trades = sorted(trades, key=lambda x: pd.Timestamp(x.open_time))
     
     cumulative_profit = 0
     equity_data = []
     
     for trade in sorted_trades:
         cumulative_profit += trade.profit
+        # Use close time if available, otherwise open time
+        time_value = trade.close_time or trade.open_time
         equity_data.append({
-            'time': trade.close_time or trade.open_time,
+            'time': pd.Timestamp(time_value),
             'equity': cumulative_profit
         })
     
@@ -38,7 +40,8 @@ def create_profit_loss_chart(trades):
     if not trades or len(trades) < 1:
         return None
     
-    sorted_trades = sorted(trades, key=lambda x: x.open_time)
+    # Sort trades by open time, converting strings to datetime for sorting
+    sorted_trades = sorted(trades, key=lambda x: pd.Timestamp(x.open_time))
     
     data = []
     for i, trade in enumerate(sorted_trades):
@@ -111,7 +114,8 @@ def create_monthly_performance(trades):
     # Group trades by month
     monthly_data = {}
     for trade in trades:
-        month = trade.open_time.strftime("%Y-%m")
+        # Convert string date to Timestamp, then format as month
+        month = pd.Timestamp(trade.open_time).strftime("%Y-%m")
         if month not in monthly_data:
             monthly_data[month] = []
         monthly_data[month].append(trade)
@@ -256,13 +260,13 @@ def main():
         st.subheader("Win/Loss Ratio")
         win_loss_fig = create_win_loss_pie(stats)
         if win_loss_fig:
-            st.plotly_chart(win_loss_fig, use_container_width=True)
+            st.plotly_chart(win_loss_fig, width='stretch')
     
     with col2:
         st.subheader("Trades by Symbol")
         symbol_fig = create_symbol_distribution(trades)
         if symbol_fig:
-            st.plotly_chart(symbol_fig, use_container_width=True)
+            st.plotly_chart(symbol_fig, width='stretch')
     
     st.divider()
     
@@ -291,7 +295,7 @@ def main():
             hovermode='x unified'
         )
         
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width='stretch')
     else:
         st.info("No closed trades to display equity curve")
     
@@ -301,7 +305,7 @@ def main():
     st.subheader("Trade-by-Trade P&L")
     pl_fig = create_profit_loss_chart(trades)
     if pl_fig:
-        st.plotly_chart(pl_fig, use_container_width=True)
+        st.plotly_chart(pl_fig, width='stretch')
     else:
         st.info("No trades to display")
     
@@ -311,7 +315,7 @@ def main():
     st.subheader("Monthly Performance")
     monthly_fig = create_monthly_performance(trades)
     if monthly_fig:
-        st.plotly_chart(monthly_fig, use_container_width=True)
+        st.plotly_chart(monthly_fig, width='stretch')
     else:
         st.info("No monthly data available")
     

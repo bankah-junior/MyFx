@@ -6,12 +6,33 @@ import pandas as pd
 from datetime import datetime
 from services.indicator_service import IndicatorService
 from services.signal_service import SignalService
+from services.account_service import AccountService
 from ui.components.charts import ChartBuilder
 from config.constants import Timeframe
 
 def main():
     """Technical Analysis page"""
     st.title("📈 Technical Analysis")
+    
+    # Get all accounts first
+    accounts = AccountService.get_all_accounts()
+    
+    if not accounts:
+        st.warning("⚠️ No accounts connected. Please add an account first.")
+        st.info("Go to 💼 Accounts page to connect your MT5 account")
+        return
+    
+    # Account selector
+    st.subheader("Select Account")
+    account_options = {a.account_number: a for a in accounts}
+    selected_account_num = st.selectbox(
+        "MT5 Account",
+        options=list(account_options.keys()),
+        format_func=lambda x: f"{x} - {account_options[x].broker_id}"
+    )
+    selected_account = account_options[selected_account_num]
+    
+    st.divider()
     
     # Symbol and timeframe selection
     col1, col2, col3 = st.columns(3)
@@ -92,11 +113,52 @@ def main():
     
     if fetch_data:
         with st.spinner(f"Fetching {symbol} data on {timeframe}..."):
-            # Fetch OHLC data
-            df = IndicatorService.get_ohlc_data(symbol, timeframe, count=candles)
+            # Try to get saved credentials, fallback to manual entry if needed
+            creds = AccountService.get_credentials(selected_account.id)
+            
+            if not creds:
+                # Show credential input if none are saved
+                st.warning("⚠️ No saved credentials. Please enter them:")
+                col_login, col_pass, col_server = st.columns([1, 1, 1.2])
+                
+                with col_login:
+                    login = st.number_input("MT5 Login", value=1, min_value=1, key="analysis_login")
+                
+                with col_pass:
+                    password = st.text_input("MT5 Password", type="password", key="analysis_password")
+                
+                with col_server:
+                    server = st.text_input("MT5 Server", value=selected_account.server, key="analysis_server")
+                
+                if not password:
+                    st.error("❌ Please enter your password")
+                    return
+                
+                login = int(login)
+            else:
+                login = creds["login"]
+                password = creds["password"]
+                server = creds["server"]
+            
+            # Fetch OHLC data with account credentials
+            df = IndicatorService.get_ohlc_data(
+                symbol, 
+                timeframe, 
+                count=candles,
+                login=login,
+                password=password,
+                server=server
+            )
             
             if df is None or df.empty:
-                st.error(f"Unable to fetch data for {symbol} on {timeframe}")
+                st.error(f"❌ Unable to fetch data for {symbol} on {timeframe}")
+                st.info(
+                    "**Troubleshooting**:\n"
+                    "- Ensure MT5 terminal is running on your computer\n"
+                    "- Check that the symbol exists on your broker\n"
+                    "- Try a different symbol (e.g., EURUSD, GBPUSD, USDJPY)\n"
+                    "- Verify your account is still connected"
+                )
                 return
             
             # Display charts
@@ -106,21 +168,21 @@ def main():
             charts = ChartBuilder.create_multi_panel_chart(df, symbol, indicators)
             
             # Display candlestick chart
-            st.plotly_chart(charts['candlestick'], use_container_width=True)
+            st.plotly_chart(charts['candlestick'], width='stretch')
             
             # Display indicator charts below
             col1, col2 = st.columns(2)
             
             if 'rsi' in charts:
                 with col1:
-                    st.plotly_chart(charts['rsi'], use_container_width=True)
+                    st.plotly_chart(charts['rsi'], width='stretch')
             
             if 'macd' in charts:
                 with col2:
-                    st.plotly_chart(charts['macd'], use_container_width=True)
+                    st.plotly_chart(charts['macd'], width='stretch')
             
             if 'volume' in charts:
-                st.plotly_chart(charts['volume'], use_container_width=True)
+                st.plotly_chart(charts['volume'], width='stretch')
             
             st.divider()
             
@@ -272,7 +334,7 @@ def main():
                 
                 st.dataframe(
                     display_df.iloc[-20:].iloc[::-1],  # Show last 20 in reverse
-                    use_container_width=True,
+                    width='stretch',
                     hide_index=True
                 )
 
