@@ -346,48 +346,41 @@ def render_sync_trades_section():
         help="How many days of trade history to fetch"
     )
 
-    col_one, col_all = st.columns(2)
+    by_id = {a.id: a for a in accounts}
+    active_ids = [a.id for a in accounts if a.status == "active"]
+    chosen = st.multiselect(
+        "Accounts to sync", list(by_id), default=active_ids or list(by_id), key="sync_accounts",
+        format_func=lambda i: f"{by_id[i].account_number} · {by_id[i].company or by_id[i].broker_id}",
+        help="Pick one account or several; trades and balances are pulled for each",
+    )
 
-    with col_one:
-        account_options = {f"{a.account_number} · {a.company or a.broker_id}": a for a in accounts}
-        selected_label = st.selectbox(
-            "Account", options=list(account_options.keys()), key="sync_account_selector"
-        )
-        selected_account = account_options[selected_label]
-
+    password_override = ""
+    if len(chosen) == 1:
         with st.expander("🔑 Use a different password (rarely needed)"):
             password_override = st.text_input(
                 "MT5 Password", type="password", key="sync_password",
                 help="Only if MT5 hasn't saved this account's password",
             )
 
-        if st.button("🔄 Sync This Account", type="primary", width="stretch"):
-            with st.spinner(f"Syncing {selected_account.account_number}..."):
-                try:
-                    count = _sync_one(selected_account, days_back, password_override)
-                    if count > 0:
-                        st.success(f"✅ Synced {count} new trades. See them on the **Trades** page.")
-                    else:
-                        st.info("ℹ️ No new trades found. If you expected some, check that the "
-                                "account's MT5 terminal is open and logged in.")
-                except Exception as e:
-                    st.error(f"❌ Sync failed: {e}")
-                    logger.error(f"Trade sync exception: {e}")
-
-    with col_all:
-        active = [a for a in accounts if a.status == "active"]
-        st.write(f"**All active accounts** ({len(active)})")
-        st.caption("Pull new trades and balances for every active account in one go.")
-        if st.button("⚡ Sync Everything", width="stretch", disabled=not active):
-            progress = st.progress(0.0)
-            for i, account in enumerate(active, start=1):
-                try:
-                    count = _sync_one(account, days_back)
-                    AccountService.refresh_balance(account.id)
-                    st.write(f"✅ {account.account_number}: {count} new trade(s)")
-                except Exception as e:
-                    st.write(f"❌ {account.account_number}: {e}")
-                progress.progress(i / len(active))
+    label = "🔄 Sync account" if len(chosen) == 1 else f"⚡ Sync {len(chosen)} accounts"
+    if st.button(label, type="primary", disabled=not chosen):
+        progress = st.progress(0.0)
+        total_new = 0
+        for i, account_id in enumerate(chosen, start=1):
+            account = by_id[account_id]
+            name = f"{account.account_number} · {account.company or account.broker_id}"
+            try:
+                count = _sync_one(account, days_back, password_override)
+                AccountService.refresh_balance(account.id)
+                total_new += count
+                st.write(f"✅ {name}: {count} new trade(s)")
+            except Exception as e:
+                st.write(f"❌ {name}: {e}")
+                logger.error(f"Trade sync exception for {account.id}: {e}")
+            progress.progress(i / len(chosen))
+        if total_new == 0:
+            st.info("ℹ️ No new trades found. If you expected some, check that each account's MT5 terminal "
+                    "is open and logged in.")
 
 
 # =========================

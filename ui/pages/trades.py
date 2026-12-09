@@ -8,7 +8,7 @@ import streamlit as st
 
 from services.account_service import AccountService
 from services.trade_service import TradeService
-from ui.components import viz
+from ui.components import market, viz
 
 PERIODS = ["All time", "Today", "Last 7 days", "Last 30 days", "Last 90 days", "Year to date", "Custom"]
 
@@ -71,12 +71,14 @@ def render_trade_filters(all_trades):
     }
 
 
-def format_trade_dataframe(trades) -> pd.DataFrame:
+def format_trade_dataframe(trades, names=None) -> pd.DataFrame:
     """Trades as a numeric DataFrame (sorts correctly; formatting via column_config)"""
     rows = []
     for t in trades:
         duration = t.duration
+        row = {"Account": names[t.account_id]} if names else {}
         rows.append({
+            **row,
             "Ticket": t.ticket,
             "Symbol": t.symbol,
             "Side": t.direction,
@@ -132,16 +134,66 @@ def render_trade_statistics(trades, currency: str = ""):
     c5.metric("Max drawdown", viz.money(-stats["max_drawdown"], currency))
 
 
-def render_symbol_breakdown(trades):
-    """Per-symbol statistics table"""
-    symbols = sorted({t.symbol for t in trades})
+def _stats_row(s) -> dict:
+    return {
+        "Trades": s["total_trades"],
+        "Win rate": s["win_rate"],
+        "Net P/L": s["total_profit"],
+        "Profit factor": None if s["profit_factor"] == float("inf") else s["profit_factor"],
+        "Expectancy": s["avg_profit"],
+        "Avg win": s["avg_win"],
+        "Avg loss": s["avg_loss"],
+        "Largest win": s["largest_win"],
+        "Largest loss": s["largest_loss"],
+        "Max DD": -s["max_drawdown"],
+        "Long P/L": s["long_profit"],
+        "Short P/L": s["short_profit"],
+        "Lots": s["total_volume"],
+    }
+
+
+COMPARE_COLUMNS = {
+    "Win rate": st.column_config.ProgressColumn(format="%.1f%%", min_value=0, max_value=100),
+    "Net P/L": st.column_config.NumberColumn(format="%+,.2f"),
+    "Profit factor": st.column_config.NumberColumn(format="%.2f", help="Empty = no losing trades (∞)"),
+    "Expectancy": st.column_config.NumberColumn(format="%+,.2f"),
+    "Avg win": st.column_config.NumberColumn(format="%+,.2f"),
+    "Avg loss": st.column_config.NumberColumn(format="%+,.2f"),
+    "Largest win": st.column_config.NumberColumn(format="%+,.2f"),
+    "Largest loss": st.column_config.NumberColumn(format="%+,.2f"),
+    "Max DD": st.column_config.NumberColumn(format="%,.2f"),
+    "Long P/L": st.column_config.NumberColumn(format="%+,.2f"),
+    "Short P/L": st.column_config.NumberColumn(format="%+,.2f"),
+    "Lots": st.column_config.NumberColumn(format="%.2f"),
+}
+
+
+def render_account_comparison(trades, accounts, names) -> None:
+    """Same statistics for each selected account, side by side (filtered trades)"""
     rows = []
-    for symbol in symbols:
-        s = TradeService.get_trade_stats(None, [t for t in trades if t.symbol == symbol])
+    for a in accounts:
+        s = TradeService.get_trade_stats(None, [t for t in trades if t.account_id == a.id])
+        rows.append({"Account": names[a.id], "Currency": a.currency or "", **_stats_row(s)})
+    st.subheader("Accounts compared")
+    st.caption("Statistics for the trades matching your filters, closed trades only")
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", column_config=COMPARE_COLUMNS)
+
+
+def render_symbol_breakdown(trades, names=None):
+    """Per-symbol statistics table (per account too when several are selected)"""
+    if names:
+        keys = sorted({(t.symbol, t.account_id) for t in trades})
+        groups = [({"Symbol": sym, "Account": names[acc]},
+                   [t for t in trades if t.symbol == sym and t.account_id == acc]) for sym, acc in keys]
+    else:
+        groups = [({"Symbol": sym}, [t for t in trades if t.symbol == sym]) for sym in sorted({t.symbol for t in trades})]
+    rows = []
+    for label, group in groups:
+        s = TradeService.get_trade_stats(None, group)
         if s["total_trades"] == 0:
             continue
         rows.append({
-            "Symbol": symbol,
+            **label,
             "Trades": s["total_trades"],
             "Win %": s["win_rate"],
             "Net P/L": s["total_profit"],
@@ -152,7 +204,8 @@ def render_symbol_breakdown(trades):
     if not rows:
         return
     st.subheader("Performance by symbol")
-    df = pd.DataFrame(rows).sort_values("Net P/L", ascending=False)
+    df = pd.DataFrame(rows).sort_values(["Symbol", "Net P/L"] if names else "Net P/L",
+                                        ascending=[True, False] if names else False)
     st.dataframe(
         df, hide_index=True, width="stretch",
         column_config={
@@ -169,54 +222,55 @@ def main():
     """Trade History page"""
     st.title("📊 Trade History & Analysis")
 
-    accounts = AccountService.get_all_accounts()
+    accounts = market.accounts_picker("trades_accounts")
     if not accounts:
-        st.warning("⚠️ No accounts connected. Add one from 💼 Accounts → Quick Connect.")
+        if AccountService.get_all_accounts():
+            st.info("Choose at least one account.")
         return
+    multi = len(accounts) > 1
+    names = {a.id: market.short_label(a) for a in accounts} if multi else None
 
-    account_options = {a.id: a for a in accounts}
-    account_id = st.selectbox(
-        "Account",
-        options=list(account_options.keys()),
-        format_func=lambda i: f"{account_options[i].account_number} · "
-                              f"{account_options[i].company or account_options[i].broker_id}",
-        key="trades_account",
-    )
-    account = account_options[account_id]
-
-    all_trades = TradeService.get_trades(account.id)
+    all_trades = [t for a in accounts for t in TradeService.get_trades(a.id)]
     if not all_trades:
         st.info("No trades yet. Sync them from the **📊 Dashboard** or **💼 Accounts → Sync Trades**.")
         return
 
     filters = render_trade_filters(all_trades)
-    trades = TradeService.filter_trades(
-        account_id=account.id,
-        date_from=filters["date_from"],
-        date_to=filters["date_to"],
-        min_profit=filters["min_profit"],
-        max_profit=filters["max_profit"],
-        status=filters["status"],
-        direction=filters["direction"],
-    )
+    trades = []
+    for a in accounts:
+        trades += TradeService.filter_trades(
+            account_id=a.id,
+            date_from=filters["date_from"],
+            date_to=filters["date_to"],
+            min_profit=filters["min_profit"],
+            max_profit=filters["max_profit"],
+            status=filters["status"],
+            direction=filters["direction"],
+        )
     if filters["symbols"]:
         trades = [t for t in trades if t.symbol in filters["symbols"]]
+    trades.sort(key=lambda t: t.close_time or t.open_time or datetime.min, reverse=True)
 
-    st.caption(f"{len(trades)} of {len(all_trades)} positions · times are MT5 server time")
+    st.caption(f"{len(trades)} of {len(all_trades)} positions"
+               f"{f' across {len(accounts)} accounts' if multi else ''} · times are MT5 server time")
     st.divider()
 
-    render_trade_statistics(trades, account.currency or "")
+    if multi:
+        render_account_comparison(trades, accounts, names)
+    else:
+        render_trade_statistics(trades, accounts[0].currency or "")
     st.divider()
-    render_symbol_breakdown(trades)
+    render_symbol_breakdown(trades, names)
 
     st.subheader("Trade details")
     if trades:
-        df = format_trade_dataframe(trades)
+        df = format_trade_dataframe(trades, names)
         st.dataframe(df, hide_index=True, width="stretch", column_config=TRADE_COLUMNS)
+        label = "multi" if multi else accounts[0].account_number
         st.download_button(
             label="📥 Download as CSV",
             data=df.to_csv(index=False),
-            file_name=f"trades_{account.account_number}_{datetime.now().strftime('%Y%m%d')}.csv",
+            file_name=f"trades_{label}_{datetime.now().strftime('%Y%m%d')}.csv",
             mime="text/csv",
         )
     else:

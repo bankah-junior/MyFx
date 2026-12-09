@@ -1,334 +1,233 @@
 # MT5 Trading Journal & Execution Platform
 
-A comprehensive Streamlit-based trading platform for managing multiple MetaTrader 5 accounts, analyzing trades, generating signals, and executing orders with built-in risk management.
+A Streamlit app for running several MetaTrader 5 accounts from one place: journal and compare your trades, analyse charts with 19 indicators, generate multi-indicator signals, and place orders with risk-based sizing on one account or several at once.
+
+![Performance dashboard](docs/screenshots/dashboard.png)
+
+## Screenshots
+
+| | |
+|---|---|
+| **Accounts: one-click Quick Connect**<br>Detects the MT5 terminals that are open and links the account they're logged into. No typing, no stored password. | **Dashboard: performance analytics**<br>Net P/L, win rate, profit factor, expectancy, drawdown and equity curve. Select several accounts to compare them side by side. |
+| ![Accounts](docs/screenshots/accounts.png) | ![Dashboard](docs/screenshots/dashboard.png) |
+| **Trades: journal with filters**<br>One row per position, net of commission and swap. Filter by period, symbol, side, status and result, then export to CSV. | **Analysis: charts and indicators**<br>Candles from M1 to monthly, overlays and indicator panels on one synced chart, with your own entries and exits marked. |
+| ![Trades](docs/screenshots/trades.png) | ![Analysis](docs/screenshots/analysis.png) |
+| **Signals: multi-indicator engine**<br>A weighted vote of every indicator with the reason for each reading, plus an ATR-based stop and target. | **Execution: orders and positions**<br>Market, limit and stop orders with optional SL/TP and risk sizing. The broker checks every order before you confirm. |
+| ![Signals](docs/screenshots/signals.png) | ![Execution](docs/screenshots/execution.png) |
 
 ## Features
 
-### Phase 1 ✅ Foundation (Complete)
-- **Multi-Account Management**: Connect and manage multiple MT5 accounts
-- **Trade History Sync**: Automatically fetch and sync trades from MT5
-- **Account Monitoring**: Real-time balance, equity, and margin tracking
-- **Modular Architecture**: Clean separation of concerns with services pattern
+### Accounts
+- **Quick Connect:** click *Detect from MT5* and every running terminal's logged-in account shows up, ready to link. Installed terminals that aren't open can be launched from the same screen.
+- **Passwordless:** the app reuses the login MT5 already remembers. A password is only needed if the terminal hasn't saved one.
+- **Many accounts, many brokers:** each account is tied to its own terminal, and the app switches between them as needed.
+- **Bulk sync:** pull trades and balances for one account or several in one click.
 
-### Phase 2 📊 Analysis & Signals (In Progress)
-- **Technical Indicators**: RSI, MACD, Bollinger Bands, EMA, SMA, ATR
-- **Signal Generation**: Combined signals from multiple indicators
-- **Trade Filtering**: Filter trades by symbol, date range, profit/loss
-- **Trade Statistics**: Win rate, profit factor, largest win/loss metrics
+### Dashboard & Trades
+- **Accurate journal:** MT5 entry and exit deals are combined into one row per position. P/L is net of commission and swap, deposits are never counted as trades, and the totals reconcile with your MT5 balance.
+- **Statistics:** win rate, profit factor, expectancy, average and largest win/loss, max drawdown, streaks, average hold time, long vs short.
+- **Charts:** cumulative P/L, drawdown, and P/L by symbol, weekday, entry hour and month, plus a trade-by-trade view.
+- **Compare accounts:** pick several accounts to see who leads on return, win rate, profit factor and drawdown, with a side-by-side table and one line per account on every chart. Results can be shown in money or as % of deposits, so accounts of different sizes compare fairly.
 
-### Phase 3 ⚡ Execution (Coming Soon)
-- **Order Placement**: Market and limit orders with validation
-- **Risk Management**: Position sizing, stop-loss, take-profit calculations
-- **Safety Confirmations**: Confirm all trades before execution
-- **Order History**: Track all placed orders and executions
+### Analysis
+- **Timeframes:** M1, M5, M15, M30, H1, H4, D1, W1 and MN.
+- **19 indicators:**
+  - On the price chart: SMA, EMA, Bollinger Bands, Keltner Channel, Donchian Channel, Parabolic SAR, Supertrend and Ichimoku Cloud.
+  - In their own panels: RSI, MACD, Stochastic, CCI, Williams %R, ADX/DMI, MFI, ROC, OBV, ATR and Volume.
+  - Every parameter can be adjusted.
+- **One synced chart:** price and indicator panels share the time axis, so zoom, pan and hover stay aligned.
+- **Your trades on the chart:** entries and exits from one or several accounts, matched across broker symbol names.
+- **Live mode:** refreshes automatically, every 5 seconds on M1.
+- **Indicator readout:** a bullish/bearish/neutral reading for each indicator, with a plain-English reason.
 
-### Phase 4 🚀 Advanced (Future)
-- **Automatic Execution**: Execute signals with safety toggles
-- **Multi-Account Broadcasting**: Execute same trade across multiple accounts
-- **Backtesting**: Test signal strategies on historical data
-- **Performance Dashboard**: Detailed analytics and metrics
+### Signals
+- **Weighted, regime-aware voting:** in a strong trend (ADX ≥ 25) trend indicators count more; in a range, oscillators count more. Group weights, threshold and voting indicators are all configurable.
+- **Trade plan:** ATR-based stop loss and take profit with a chosen reward:risk.
+- **Multi-timeframe:** one symbol from M1 to D1, showing whether the timeframes agree.
+- **Scanner:** ranks your Market Watch symbols by signal strength.
+- **History:** save signals and filter them by account.
+- **Trade it:** sends a signal to Execution with side, stop and target pre-filled.
 
-## Project Structure
+### Execution
+- **Order types:** Market, Limit and Stop. The app explains when you've picked the wrong one, for example a Buy Limit above the market.
+- **Stop loss / take profit (optional):**
+  - Stop loss by price, by distance in points, or as a multiple of ATR.
+  - Take profit by price, by points, or as a multiple of your risk (R).
+- **Position sizing:**
+  - Fixed lots, % of equity, or a fixed risk amount.
+  - Sizing uses the symbol's real tick value, so it's correct for forex, gold, indices and crypto alike.
+- **Broker check before every order:** the review dialog runs MT5's `order_check` and shows margin, loss at SL and profit at TP. Nothing is sent until you confirm.
+- **One or several accounts:**
+  - Choose which accounts to view, and separately which ones receive an order.
+  - Each target account is sized from its own equity and checked by its own broker.
+  - Symbol names are matched across brokers, for example XM `GOLD` = Darwinex `XAUUSD`.
+- **Managing positions:** close fully or partially, change SL/TP, move the stop to break-even, or close all.
+- **Managing pending orders:** cancel or modify them.
+- **Respects broker rules:** volume step and limits, price digits, minimum stop distance, and the filling mode each symbol accepts. Rejections come back as readable messages.
+- **Order log:** every order sent from the app, with its outcome.
 
-```
-MyFx/
-├── config/              # Configuration & constants
-│   ├── settings.py     # App settings
-│   └── constants.py    # Enums and constants
-├── core/               # MT5 integration & models
-│   ├── mt5_client.py   # MT5 connection wrapper
-│   └── account.py      # Account/Trade models
-├── services/           # Business logic
-│   ├── account_service.py      # Account management
-│   ├── trade_service.py        # Trade history & filtering
-│   ├── indicator_service.py    # Technical indicators
-│   └── signal_service.py       # Signal generation
-├── execution/          # Order management
-│   ├── order_executor.py       # Order placement
-│   └── risk_manager.py         # Risk calculations
-├── database/           # Database layer
-│   └── db.py          # SQLite management
-├── ui/                 # Streamlit UI
-│   ├── pages/         # Page modules
-│   └── components/    # Reusable components
-├── utils/             # Utilities
-│   ├── logging.py
-│   ├── time_utils.py
-│   └── validators.py
-├── main.py           # Streamlit entry point
-├── requirements.txt   # Python dependencies
-└── README.md         # This file
-```
-
-## Installation
+## Getting started
 
 ### Prerequisites
-- Python 3.9+
-- MetaTrader 5 installed and running
-- MT5 account with trading enabled
+- Windows with **MetaTrader 5** installed, logged in to your account(s)
+- **Python 3.12** (the pinned dependency versions are tested on 3.12)
+- In MT5, the **Algo Trading** button must be on (green) to place orders from the app
 
 ### Setup
 
-1. **Clone/Create project**
-   ```bash
-   cd D:\Coding\Python\MyFx
-   ```
+```powershell
+cd D:\Coding\Python\MyFx
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
 
-2. **Install dependencies**
-   ```bash
-   pip install -r requirements.txt
-   ```
+Optionally copy `.env.example` to `.env` and adjust the settings.
 
-3. **Configure environment** (optional)
-   ```bash
-   cp .env.example .env
-   # Edit .env with your settings
-   ```
+### Run
 
-4. **Run the app**
-   ```bash
-   streamlit run main.py
-   ```
+```powershell
+.\.venv\Scripts\python.exe -m streamlit run main.py
+```
 
-The app will open at `http://localhost:8501`
+The app opens at `http://localhost:8501`.
 
 ## Usage
 
-### Adding an Account
-1. Navigate to **💼 Accounts** page
-2. Enter MT5 credentials:
-   - Account Number
-   - MT5 Server (e.g., XTBGlobal-Demo)
-   - Login
-   - Password
-3. Click "Connect Account"
-4. Account will be saved and synced automatically
+### 1. Connect an account
+1. Open MetaTrader 5 and log in.
+2. In the app, go to **💼 Accounts → Quick Connect** and click **🔍 Detect from MT5**.
+3. Choose how much trade history to import, then click the link button on the detected account.
 
-### Viewing Trade History
-1. Go to **📊 Trades** page
-2. Select account from sidebar
-3. Use filters:
-   - Symbol (EURUSD, GBPUSD, etc.)
-   - Date range
-   - Profit/Loss range
-   - Status (open/closed)
+Repeat for each broker terminal. Manual entry is still available under *Manual entry (advanced)* if detection can't see a terminal.
 
-### Analyzing Symbols
-1. Go to **📈 Analysis** page
-2. Select symbol and timeframe
-3. View technical indicators:
-   - Moving averages (SMA, EMA)
-   - Oscillators (RSI, MACD)
-   - Volatility (Bollinger Bands, ATR)
+### 2. Review performance
+- **🏠 Dashboard:** pick one account for its full analytics, or several to compare them. **🔄 Sync from MT5** pulls the latest trades and balances.
+- **📊 Trades:** filter the journal and download it as CSV.
 
-### Generating Signals
-1. Go to **🎯 Signals** page
-2. Select symbol and analysis parameters
-3. View signal confidence and component indicators
-4. (Phase 4) Auto-execute or broadcast to multiple accounts
+### 3. Analyse and get signals
+- **📈 Analysis:** pick a symbol and timeframe, add overlays and panels, and turn on **Live** for automatic refresh.
+- **🎯 Signals:** analyse a single symbol, compare timeframes, or scan your watchlist. **⚡ Trade it** opens Execution with the plan pre-filled.
 
-### Executing Orders
-1. Go to **⚡ Execution** page
-2. Create order with:
-   - Symbol, direction (BUY/SELL)
-   - Entry price, stop-loss, take-profit
-   - Position sizing (manual or risk-based)
-3. Review confirmation dialog
-4. Execute order
+### 4. Place and manage orders
+1. Go to **⚡ Execution** and choose the accounts to view.
+2. In **New order**, choose which accounts receive the order. Then set the symbol, side, order type, SL/TP and position size.
+3. Click **🔍 Review & send**. Each broker checks the order and shows margin and money at risk.
+4. Confirm to send. Manage results in the **Positions** and **Pending** tabs.
 
-## Architecture
+> Test on a demo account first. The review step is your last chance to check an order before it reaches the market.
 
-### MT5 Client
-Singleton wrapper around MetaTrader5 library handling:
-- Connection management
-- Account info retrieval
-- Trade history fetching
-- Order placement
-- Rate data retrieval
+## Project structure
 
-### Service Layer
-Modular services for business logic:
-- **AccountService**: Multi-account management
-- **TradeService**: Trade sync, filtering, statistics
-- **IndicatorService**: Technical analysis calculations
-- **SignalService**: Signal generation and storage
-- **OrderExecutor**: Order placement with validation
-- **RiskManager**: Position sizing and risk calculations
+```
+MyFx/
+├── config/                  # Settings and constants
+├── core/
+│   ├── mt5_client.py        # MT5 connection wrapper (per-account terminal)
+│   ├── mt5_discovery.py     # Detects running / installed MT5 terminals
+│   └── account.py           # Account and Trade models + repositories
+├── services/
+│   ├── account_service.py   # Linking accounts, balances, credentials
+│   ├── trade_service.py     # Position sync from MT5 deals, filters, statistics
+│   ├── indicator_service.py # Market data + indicator registry (19 indicators)
+│   └── signal_service.py    # Weighted voting, trade plans, multi-symbol analysis
+├── execution/
+│   ├── order_executor.py    # Order checks, sending, position & pending management
+│   └── risk_manager.py      # Position sizing, stops and targets
+├── database/db.py           # SQLite schema and migrations
+├── ui/
+│   ├── pages/               # Dashboard, Accounts, Trades, Analysis, Signals, Execution
+│   └── components/          # Charts, account/symbol pickers, chart styling
+├── utils/                   # Logging, encryption, validators
+├── tests/                   # Test scripts
+├── docs/                    # Notes and screenshots
+├── main.py                  # Streamlit entry point
+└── requirements.txt
+```
 
-### Database
-SQLite with normalized schema:
-- **accounts**: Account information
-- **trades**: Trade history
-- **signals**: Generated signals
-- **orders**: Placed orders
-- **indicator_cache**: OHLC data cache
+## API reference
 
-## Key Design Decisions
+The services can be used outside the UI. Every MT5 call takes `login`, `password` and `server`. `password` may be `None` when the terminal has the login saved.
 
-1. **SQLite**: Lightweight, portable, syncs with MT5 support
-2. **Service Pattern**: Each business domain is independent and testable
-3. **Context Managers**: Safe database operations with automatic commits
-4. **Logging**: All operations logged for debugging
-5. **Safety First**: Confirmations before all trades
-6. **Modular**: Easy to extend with new indicators, strategies, etc.
-
-## Roadmap
-
-- [x] Phase 1: Foundation (Project setup, MT5 integration, accounts)
-- [ ] Phase 2: Analysis & Signals (Indicators, filtering, signal generation)
-- [ ] Phase 3: Execution (Order placement, risk management, UI)
-- [ ] Phase 4: Advanced (Automation, backtesting, analytics)
-
-### Future Enhancements
-- Discord/Email notifications
-- API for external integrations
-- Cloud account sync
-- Machine learning signal generation
-- Performance analytics dashboard
-- Portfolio correlation analysis
-- Mobile app
-
-## API Reference
-
-### AccountService
+### Accounts
 ```python
 from services.account_service import AccountService
 
-# Add account
-account = AccountService.add_account(
-    broker_id="XTB",
-    account_number="123456",
-    server="XTBGlobal-Demo",
-    login=123456,
-    password="password"
-)
-
-# Get all accounts
 accounts = AccountService.get_all_accounts()
-
-# Get account stats
-stats = AccountService.get_account_stats(account_id=1)
+creds = AccountService.get_credentials(account_id=1)   # login, password (or None), server, terminal_path
+AccountService.refresh_balance(account_id=1)
 ```
 
-### TradeService
+### Trades
 ```python
+from datetime import datetime
 from services.trade_service import TradeService
 
-# Sync trades
-count = TradeService.sync_trades(
-    account_id=1,
-    login=123456,
-    password="password",
-    server="XTBGlobal-Demo",
-    days_back=90
-)
+new = TradeService.sync_trades(account_id=1, login=123456, password=None, server="Broker-Demo", days_back=90)
 
-# Filter trades
-trades = TradeService.filter_trades(
-    account_id=1,
-    symbol="EURUSD",
-    date_from=datetime(2024, 1, 1),
-    min_profit=0
-)
-
-# Get statistics
-stats = TradeService.get_trade_stats(account_id=1)
+trades = TradeService.filter_trades(account_id=1, symbol="EURUSD", date_from=datetime(2026, 1, 1), status="closed")
+stats = TradeService.get_trade_stats(None, trades)     # win_rate, profit_factor, max_drawdown, ...
 ```
 
-### SignalService
+### Indicators and signals
 ```python
+from services.indicator_service import IndicatorService
 from services.signal_service import SignalService
 
-# Analyze symbol
-analysis = SignalService.analyze_symbol(
-    symbol="EURUSD",
-    timeframe="H1",
-    login=123456,
-    password="password",
-    server="XTBGlobal-Demo"
-)
+df = IndicatorService.get_ohlc_data("EURUSD", "M15", 300, login=123456, password=None, server="Broker-Demo")
+stoch = IndicatorService.compute(df, "stoch", k=14, d=3)          # any registry key: rsi, cci, adx, ichimoku, ...
+readings = IndicatorService.evaluate(df)                           # [{name, vote, reason}, ...]
 
-# Save signal
-signal_id = SignalService.save_signal(
-    account_id=1,
-    symbol="EURUSD",
-    signal_type="BUY",
-    confidence=0.75
-)
+result = SignalService.analyze_symbol("EURUSD", "H1", login=123456, password=None, server="Broker-Demo")
+print(result["signal"], result["score"], result["plan"])           # BUY/SELL/HOLD, -1..+1, ATR stop/target
+
+matrix = SignalService.analyze_many(["EURUSD", "GBPUSD"], ["M15", "H1", "H4"], login=123456, server="Broker-Demo")
 ```
 
-### OrderExecutor
+### Orders
 ```python
-from execution.order_executor import OrderExecutor
+from execution.order_executor import OrderExecutor, OrderTicket
+from execution.risk_manager import RiskManager
 
-# Place market order
-result = OrderExecutor.place_market_order(
-    account_id=1,
-    symbol="EURUSD",
-    order_type="BUY",
-    volume=1.0,
-    login=123456,
-    password="password",
-    server="XTBGlobal-Demo"
-)
+ticket = OrderTicket(symbol="EURUSD", side="BUY", volume=0.10, kind="MARKET", sl=1.0800, tp=1.0950)
 
-# Place order with risk management
-result = OrderExecutor.place_order_with_risk(
-    account_id=1,
-    symbol="EURUSD",
-    order_type="BUY",
-    entry_price=1.0950,
-    stop_loss_price=1.0930,
-    account_equity=10000,
-    risk_percent=2.0,
-    risk_to_reward=2.0
-)
+check = OrderExecutor.check_order(ticket, login=123456, password=None, server="Broker-Demo")
+print(check["ok"], check["message"], check["margin"], check["loss_at_sl"])
+
+if check["ok"]:
+    result = OrderExecutor.send_order(account_id=1, t=ticket, login=123456, password=None, server="Broker-Demo")
+
+# Pending orders: kind="LIMIT" or "STOP" with price=...; leave sl/tp as None for no stop/target
+OrderExecutor.close_position(account_id=1, ticket=123, volume=0.05, login=123456, server="Broker-Demo")
+OrderExecutor.modify_position(ticket=123, sl=1.0850, tp=None, login=123456, server="Broker-Demo")
+
+# Lots for a 1% risk, using the symbol's value of a 1.0 price move per lot (tick_value / tick_size)
+lots = RiskManager.calculate_position_size_by_risk(10_000, 1.0, entry_price=1.0900, stop_loss_price=1.0850,
+                                                   pip_value=100_000, volume_step=0.01)
 ```
 
 ## Troubleshooting
 
-### MT5 Connection Issues
-1. Ensure MT5 is running and not in offline mode
-2. Check account number and server name
-3. Verify credentials are correct
-4. Check firewall settings
-
-### Database Errors
-- Database file will be created automatically in project root
-- If corrupted, delete `trading.db` and restart app
-- Logs are saved in `logs/` directory
-
-### Indicator Calculation Issues
-- Ensure you have sufficient historical data (at least 50 candles)
-- Check symbol name is correct
-- Verify timeframe is valid (M1, M5, H1, D1, etc.)
-
-## Contributing
-
-This is a personal trading project. Modifications and extensions are welcome for personal use.
+| Problem | What to do |
+|---|---|
+| *Detect from MT5* finds nothing | Make sure the terminal is open and logged in, then click Detect again. Installed terminals that aren't running are listed with a button to open them. |
+| Orders are rejected with "Algo Trading is off" | Click the **Algo Trading** button in the MT5 toolbar so it turns green. |
+| "Symbol isn't available on this account" | Brokers name instruments differently (`GOLD` vs `XAUUSD`, `EURUSDm`). Pick the symbol from the dropdown, which lists your broker's own names. |
+| Trades or balances look out of date | Click **🔄 Sync from MT5** on the Dashboard, or use **Accounts → Sync Trades**. |
+| Running the test scripts fails with `UnicodeEncodeError` | Run them with UTF-8 console output: `$env:PYTHONIOENCODING = "utf-8"`. |
+| Database problems | The SQLite file is `trading.db` in the project root; migrations run automatically on start. Logs are in `logs/`. |
 
 ## Disclaimer
 
-This platform is for educational and personal use only. Trading forex/CFDs involves significant risk. Always:
+This platform is for educational and personal use only. Trading forex and CFDs carries significant risk. Always:
 - Use proper risk management
-- Test strategies on demo accounts first
+- Test on demo accounts first
 - Never risk more than you can afford to lose
-- Consult financial advisors before trading real accounts
+- Consult a financial adviser before trading real money
 
 ## License
 
-Personal project - Not for commercial use.
-
-## Support
-
-For issues and questions:
-1. Check logs in `logs/` directory
-2. Review code comments and docstrings
-3. Refer to API reference section
-4. Check Phase-specific documentation
+Personal project, not for commercial use.
 
 ---
 
-**Version**: 1.0.0  
-**Status**: Phase 1 Complete, Phase 2-4 In Development  
-**Last Updated**: 2026-03-23
+**Version:** 1.0.0 · **Last updated:** 2026-12-09

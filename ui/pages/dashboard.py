@@ -7,7 +7,7 @@ import streamlit as st
 
 from services.account_service import AccountService
 from services.trade_service import TradeService
-from ui.components import viz
+from ui.components import market, viz
 
 WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
@@ -49,16 +49,21 @@ def _duration(seconds: float) -> str:
     return f"{hours:.1f} h" if hours < 48 else f"{hours / 24:.1f} d"
 
 
-def sync_account(account) -> None:
-    creds = AccountService.get_credentials(account.id)
-    if not creds:
-        st.error("This account has no MT5 login on record. Re-add it from Accounts → Quick Connect.")
-        return
-    with st.spinner("Syncing trades and balance from MT5..."):
-        new = TradeService.sync_trades(account.id, creds["login"], creds["password"], creds["server"],
-                                       days_back=3650)
-        AccountService.refresh_balance(account.id)
-    st.toast(f"Synced: {new} new trade(s)", icon="✅")
+def sync_accounts(accounts) -> None:
+    for account in accounts:
+        name = market.short_label(account)
+        creds = AccountService.get_credentials(account.id)
+        if not creds:
+            st.error(f"{name} has no MT5 login on record. Re-add it from Accounts → Quick Connect.")
+            continue
+        with st.spinner(f"Syncing {name} from MT5..."):
+            try:
+                new = TradeService.sync_trades(account.id, creds["login"], creds["password"], creds["server"],
+                                               days_back=3650)
+                AccountService.refresh_balance(account.id)
+                st.toast(f"{name}: {new} new trade(s)", icon="✅")
+            except Exception as e:
+                st.error(f"{name}: sync failed ({e})")
 
 
 def render_kpis(stats, account) -> None:
@@ -97,7 +102,7 @@ def chart_equity(df: pd.DataFrame) -> go.Figure:
 def chart_drawdown(df: pd.DataFrame) -> go.Figure:
     fig = go.Figure(go.Scatter(
         x=df["close_time"], y=df["drawdown"], mode="lines", name="Drawdown",
-        line=dict(color=viz.LOSS, width=2), fill="tozeroy", fillcolor="rgba(235,98,99,0.18)",
+        line=dict(color=viz.LOSS, width=2), fill="tozeroy", fillcolor=viz.LOSS_FILL,
         hovertemplate="%{x|%Y-%m-%d %H:%M}<br>Drawdown %{y:,.2f}<extra></extra>",
     ))
     return viz.style(fig, height=180, title="Drawdown from peak")
@@ -181,31 +186,209 @@ def render_details(stats, account) -> None:
     col2.dataframe(pd.DataFrame(rows[half:], columns=["Metric", "Value"]), hide_index=True, width="stretch")
 
 
+# =========================
+# COMPARISON (several accounts)
+# =========================
+def comparison_rows(accounts):
+    """Per-account stats and P/L frames, with % figures relative to money deposited"""
+    rows = []
+    for account in accounts:
+        trades = TradeService.get_trades(account.id)
+        stats = TradeService.get_trade_stats(account.id, trades)
+        df = trades_frame(trades)
+        deposits = account.balance - stats["total_profit"]  # money put in
+        if not df.empty and deposits > 0:
+            df["cum_pct"] = df["cum"] / deposits * 100
+            df["dd_pct"] = df["drawdown"] / (deposits + df["peak"]) * 100
+        rows.append({"account": account, "stats": stats, "df": df, "deposits": deposits})
+    return rows
+
+
+def _return_pct(r):
+    return r["stats"]["total_profit"] / r["deposits"] * 100 if r["deposits"] > 0 else None
+
+
+def _dd_pct(r):
+    return float(r["df"]["dd_pct"].min()) if "dd_pct" in r["df"] and not r["df"].empty else None
+
+
+def render_leaders(rows) -> None:
+    """Which account leads on each headline metric"""
+    scored = [r for r in rows if r["stats"]["total_trades"]]
+    if len(scored) < 2:
+        return
+
+    def leader(col, label, fn, fmt, lowest=False):
+        values = [(fn(r), r) for r in scored if fn(r) is not None]
+        if values:
+            value, r = (min if lowest else max)(values, key=lambda v: v[0])
+            col.metric(label, market.short_label(r["account"]), fmt(value), delta_color="off")
+
+    def pf(r):
+        v = r["stats"]["profit_factor"]
+        return 1e12 if v == float("inf") else v
+
+    c1, c2, c3, c4 = st.columns(4)
+    leader(c1, "Best return", _return_pct, lambda v: f"{v:+.1f}%")
+    leader(c2, "Best win rate", lambda r: r["stats"]["win_rate"], lambda v: f"{v:.1f}%")
+    leader(c3, "Best profit factor", pf, lambda v: "∞" if v >= 1e12 else f"{v:.2f}")
+    leader(c4, "Smallest drawdown", _dd_pct, lambda v: f"{v:.1f}%")
+
+
+def render_comparison_table(rows) -> None:
+    table = []
+    for r in rows:
+        a, s = r["account"], r["stats"]
+        table.append({
+            "Account": market.short_label(a),
+            "Type": a.mode_label or "",
+            "Currency": a.currency or "",
+            "Balance": a.balance,
+            "Net P/L": s["total_profit"],
+            "Return %": _return_pct(r),
+            "Trades": s["total_trades"],
+            "Win rate": s["win_rate"],
+            "Profit factor": None if s["profit_factor"] == float("inf") else s["profit_factor"],
+            "Expectancy": s["avg_profit"],
+            "Avg win": s["avg_win"],
+            "Avg loss": s["avg_loss"],
+            "Max DD": -s["max_drawdown"],
+            "Max DD %": _dd_pct(r),
+            "Lots": s["total_volume"],
+            "Avg hold": _duration(s["avg_duration_seconds"]),
+            "Open": s["open_trades"],
+        })
+    st.dataframe(pd.DataFrame(table), hide_index=True, width="stretch", column_config={
+        "Balance": st.column_config.NumberColumn(format="%,.2f"),
+        "Net P/L": st.column_config.NumberColumn(format="%+,.2f"),
+        "Return %": st.column_config.NumberColumn(format="%+.1f%%", help="Net P/L ÷ money deposited"),
+        "Win rate": st.column_config.ProgressColumn(format="%.1f%%", min_value=0, max_value=100),
+        "Profit factor": st.column_config.NumberColumn(format="%.2f", help="Empty = no losing trades (∞)"),
+        "Expectancy": st.column_config.NumberColumn(format="%+,.2f", help="Average net result per trade"),
+        "Avg win": st.column_config.NumberColumn(format="%+,.2f"),
+        "Avg loss": st.column_config.NumberColumn(format="%+,.2f"),
+        "Max DD": st.column_config.NumberColumn(format="%,.2f"),
+        "Max DD %": st.column_config.NumberColumn(format="%.1f%%", help="Largest fall from a peak, % of equity then"),
+        "Lots": st.column_config.NumberColumn(format="%.2f"),
+    })
+
+
+def _grouped_bars(rows, title, series_fn, labels, horizontal=False, height=300) -> go.Figure:
+    """One bar per account per category, coloured by account"""
+    traces = []
+    for r in rows:
+        series = series_fn(r["df"]).reindex(labels, fill_value=0)
+        name = market.short_label(r["account"])
+        common = dict(name=name, marker_color=market.account_color(r["account"].id))
+        if horizontal:
+            traces.append(go.Bar(y=labels, x=list(series.values), orientation="h",
+                                 hovertemplate=f"{name} · %{{y}}: %{{x:+,.2f}}<extra></extra>", **common))
+        else:
+            traces.append(go.Bar(x=labels, y=list(series.values),
+                                 hovertemplate=f"{name} · %{{x}}: %{{y:+,.2f}}<extra></extra>", **common))
+    fig = go.Figure(traces)
+    viz.style(fig, height=height, title=title, legend=True)
+    fig.update_layout(barmode="group", hovermode="closest", bargroupgap=0.08)
+    if horizontal:
+        fig.update_xaxes(showgrid=True, gridcolor=viz.GRID, zeroline=True, zerolinecolor=viz.AXIS)
+        fig.update_yaxes(showgrid=False, autorange="reversed")
+    return fig
+
+
+def render_comparison_charts(rows, percent: bool) -> None:
+    rows = [r for r in rows if not r["df"].empty]
+    if not rows:
+        st.info("None of the selected accounts has closed trades yet.")
+        return
+
+    def lines(col, title, suffix, height):
+        fig = go.Figure()
+        for r in rows:
+            if col not in r["df"]:
+                continue
+            name = market.short_label(r["account"])
+            fig.add_trace(go.Scatter(
+                x=r["df"]["close_time"], y=r["df"][col], mode="lines", name=name,
+                line=dict(color=market.account_color(r["account"].id), width=2),
+                hovertemplate=f"{name} %{{y:+,.2f}}{suffix}<extra></extra>",
+            ))
+        viz.style(fig, height=height, title=title, legend=True)
+        if suffix:
+            fig.update_yaxes(ticksuffix=suffix)
+        st.plotly_chart(fig, theme=None, width="stretch")
+
+    if percent:
+        lines("cum_pct", "Cumulative return (% of deposits)", "%", 340)
+        lines("dd_pct", "Drawdown from peak (%)", "%", 220)
+    else:
+        lines("cum", "Cumulative net P/L", "", 340)
+        lines("drawdown", "Drawdown from peak", "", 220)
+
+    months = sorted({m for r in rows for m in r["df"]["close_time"].dt.strftime("%Y-%m")})
+    st.plotly_chart(_grouped_bars(rows, "Monthly net P/L",
+                                  lambda d: d.groupby(d["close_time"].dt.strftime("%Y-%m"))["net"].sum(), months),
+                    theme=None, width="stretch")
+
+    c1, c2 = st.columns(2)
+    with c1:
+        symbols = sorted({s for r in rows for s in r["df"]["symbol"]})
+        st.plotly_chart(_grouped_bars(rows, "Net P/L by symbol", lambda d: d.groupby("symbol")["net"].sum(), symbols,
+                                      horizontal=True, height=max(260, 26 * len(symbols) * len(rows) + 80)),
+                        theme=None, width="stretch")
+    with c2:
+        st.plotly_chart(_grouped_bars(rows, "Long vs short", lambda d: d.groupby("direction")["net"].sum(),
+                                      ["BUY", "SELL"]), theme=None, width="stretch")
+
+    c1, c2 = st.columns(2)
+    with c1:
+        st.plotly_chart(_grouped_bars(
+            rows, "Net P/L by weekday (close)",
+            lambda d: d.groupby(d["close_time"].dt.dayofweek)["net"].sum().rename(index=lambda i: WEEKDAYS[i]),
+            WEEKDAYS[:5]), theme=None, width="stretch")
+    with c2:
+        st.plotly_chart(_grouped_bars(
+            rows, "Net P/L by entry hour", lambda d: d.groupby(d["open_time"].dt.strftime("%H"))["net"].sum(),
+            [f"{h:02d}" for h in range(24)]), theme=None, width="stretch")
+
+
+def render_comparison(accounts) -> None:
+    rows = comparison_rows(accounts)
+    render_leaders(rows)
+    st.subheader("Side by side")
+    render_comparison_table(rows)
+    st.divider()
+
+    currencies = {r["account"].currency for r in rows}
+    scale = st.segmented_control(
+        "Scale", ["% of deposits", "Money"], default="% of deposits", key="dash_compare_scale",
+        help="Percent puts accounts of different sizes (or currencies) on the same footing",
+    ) or "% of deposits"
+    if scale == "Money" and len(currencies) > 1:
+        st.warning("These accounts use different currencies, so money amounts aren't directly comparable.")
+    render_comparison_charts(rows, percent=scale != "Money")
+
+
 def main():
     """Performance Analytics Dashboard"""
     st.title("📊 Performance Analytics")
 
-    accounts = AccountService.get_all_accounts()
-    if not accounts:
-        st.warning("⚠️ No accounts connected. Add one from 💼 Accounts → Quick Connect.")
-        return
-
-    account_options = {a.id: a for a in accounts}
     col_sel, col_sync = st.columns([4, 1], vertical_alignment="bottom")
     with col_sel:
-        account_id = st.selectbox(
-            "Account",
-            options=list(account_options.keys()),
-            format_func=lambda i: f"{account_options[i].account_number} · "
-                                  f"{account_options[i].company or account_options[i].broker_id}"
-                                  f"{' · ' + account_options[i].mode_label if account_options[i].mode_label else ''}",
-            key="dashboard_account",
-        )
+        accounts = market.accounts_picker("dashboard_accounts")
+    if not accounts:
+        if AccountService.get_all_accounts():
+            st.info("Choose at least one account.")
+        return
     with col_sync:
-        if st.button("🔄 Sync from MT5", width="stretch", help="Pull all trades and the latest balance"):
-            sync_account(account_options[account_id])
+        if st.button("🔄 Sync from MT5", width="stretch",
+                     help="Pull all trades and the latest balance for the selected accounts"):
+            sync_accounts(accounts)
 
-    account = AccountService.get_account(account_id)
+    if len(accounts) > 1:
+        render_comparison([AccountService.get_account(a.id) for a in accounts])
+        return
+
+    account = AccountService.get_account(accounts[0].id)
     trades = TradeService.get_trades(account.id)
     stats = TradeService.get_trade_stats(account.id, trades)
 

@@ -1,12 +1,13 @@
 """
 Execution page - place market/pending orders with optional SL/TP and
-risk-based sizing, and manage open positions and pending orders.
+risk-based sizing on one or several accounts, and manage open positions and
+pending orders across the accounts you choose to view.
 
-Every order is checked by the broker (mt5.order_check) in a review dialog
-before anything is sent.
+Every order is checked by each account's broker (mt5.order_check) in a review
+dialog before anything is sent.
 """
 from datetime import datetime, timedelta
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import pandas as pd
 import streamlit as st
@@ -51,23 +52,40 @@ def live_quote(account_id: int, symbol: str, atr_tf: str) -> Dict[str, Any]:
 
 @st.cache_data(ttl=3, show_spinner=False)
 def live_positions(account_id: int):
-    return OrderExecutor.get_positions(*_login(account_id))
+    try:
+        return OrderExecutor.get_positions(*_login(account_id))
+    except Exception as e:
+        logger.warning(f"Positions for account {account_id} unavailable: {e}")
+        return []
 
 
 @st.cache_data(ttl=3, show_spinner=False)
 def live_pending(account_id: int):
-    return OrderExecutor.get_pending(*_login(account_id))
+    try:
+        return OrderExecutor.get_pending(*_login(account_id))
+    except Exception as e:
+        logger.warning(f"Pending orders for account {account_id} unavailable: {e}")
+        return []
+
+
+def _clear_caches() -> None:
+    for fn in (live_status, live_quote, live_positions, live_pending):
+        fn.clear()
+
+
+def _refresh_journal(account_ids) -> None:
+    for account_id in set(account_ids):
+        try:
+            TradeService.sync_trades(account_id, *_login(account_id), days_back=7)
+        except Exception as e:  # journal refresh is best-effort
+            logger.warning(f"Journal sync after trade failed for {account_id}: {e}")
 
 
 def _after_action(account_id: int, result: Dict[str, Any], success_text: str) -> None:
     """Refresh caches + journal, and leave a message for the next run"""
-    for fn in (live_status, live_quote, live_positions, live_pending):
-        fn.clear()
+    _clear_caches()
     if result.get("ok"):
-        try:
-            TradeService.sync_trades(account_id, *_login(account_id), days_back=7)
-        except Exception as e:  # journal refresh is best-effort
-            logger.warning(f"Journal sync after trade failed: {e}")
+        _refresh_journal([account_id])
         st.session_state.exec_flash = ("success", success_text)
     else:
         st.session_state.exec_flash = ("error", result.get("message", "Request failed"))
@@ -92,21 +110,49 @@ def show_flash() -> None:
 # =========================
 # HEADER
 # =========================
-def render_status(account) -> Optional[Dict[str, Any]]:
-    status = live_status(account.id)
-    for problem in status.get("problems", []):
-        st.warning(problem, icon="⚠️")
-    if "balance" not in status:
-        return None
-    cur = status["currency"]
-    c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Balance", f"{status['balance']:,.2f} {cur}")
-    c2.metric("Equity", f"{status['equity']:,.2f} {cur}", f"{status['profit']:+,.2f}" if status["profit"] else None)
-    c3.metric("Free margin", f"{status['margin_free']:,.2f} {cur}")
-    c4.metric("Margin level", f"{status['margin_level']:,.0f}%" if status["margin_level"] else "—")
-    c5.metric("Leverage", f"1:{status['leverage']}", "Hedging" if status["hedging"] else "Netting",
-              delta_color="off")
-    return status
+def render_status(accounts) -> Dict[int, Dict[str, Any]]:
+    """Live account figures; one row per account when several are viewed"""
+    statuses = {a.id: live_status(a.id) for a in accounts}
+    multi = len(accounts) > 1
+    for a in accounts:
+        for problem in statuses[a.id].get("problems", []):
+            st.warning(f"**{market.short_label(a)}**: {problem}" if multi else problem, icon="⚠️")
+
+    if not multi:
+        status = statuses[accounts[0].id]
+        if "balance" in status:
+            cur = status["currency"]
+            c1, c2, c3, c4, c5 = st.columns(5)
+            c1.metric("Balance", f"{status['balance']:,.2f} {cur}")
+            c2.metric("Equity", f"{status['equity']:,.2f} {cur}",
+                      f"{status['profit']:+,.2f}" if status["profit"] else None)
+            c3.metric("Free margin", f"{status['margin_free']:,.2f} {cur}")
+            c4.metric("Margin level", f"{status['margin_level']:,.0f}%" if status["margin_level"] else "—")
+            c5.metric("Leverage", f"1:{status['leverage']}", "Hedging" if status["hedging"] else "Netting",
+                      delta_color="off")
+        return statuses
+
+    rows = []
+    for a in accounts:
+        s = statuses[a.id]
+        rows.append({
+            "Account": market.short_label(a),
+            "Ready": "✅ ready" if s.get("ok") else "⚠️ see warning",
+            "Currency": s.get("currency", a.currency or ""),
+            "Balance": s.get("balance"),
+            "Equity": s.get("equity"),
+            "Floating P/L": s.get("profit"),
+            "Free margin": s.get("margin_free"),
+            "Margin level %": s.get("margin_level") or None,
+            "Leverage": f"1:{s['leverage']}" if s.get("leverage") else "",
+        })
+    money = st.column_config.NumberColumn(format="%,.2f")
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", column_config={
+        "Balance": money, "Equity": money, "Free margin": money,
+        "Floating P/L": st.column_config.NumberColumn(format="%+,.2f"),
+        "Margin level %": st.column_config.NumberColumn(format="%,.0f"),
+    })
+    return statuses
 
 
 # =========================
@@ -150,23 +196,61 @@ def seed_prices(symbol: str, side: str, kind: str, bid: float, ask: float, atr: 
     st.session_state.exec_tp_price = round(entry + 3 * step if buy else entry - 3 * step, digits)
 
 
-def render_order_form(account, status: Optional[Dict[str, Any]]) -> None:
+def choose_targets(accounts) -> List[Any]:
+    """Which of the viewed accounts receive the order"""
+    if len(accounts) == 1:
+        return accounts
+    by_id = {a.id: a for a in accounts}
+    key = "exec_targets"
+    if key in st.session_state:
+        st.session_state[key] = [i for i in st.session_state[key] if i in by_id]
+        kwargs = {}
+    else:
+        kwargs = {"default": [accounts[0].id]}
+    chosen = st.multiselect(
+        "Send order to", list(by_id), format_func=lambda i: market.account_label(by_id[i]), key=key,
+        placeholder="Choose the account(s) to trade",
+        help="One account, or several to place the same order on each. Risk-based sizing is worked out "
+             "per account from its own equity.", **kwargs)
+    return [by_id[i] for i in chosen]
+
+
+def _size(mode: str, spec: Dict[str, Any], equity: float, entry: float, sl: Optional[float],
+          lots: float, pct: float, amount: float) -> float:
+    """Volume for one account under the chosen sizing mode"""
+    if mode == "Lots":
+        return lots
+    if not sl:
+        return 0.0
+    pip_value = spec["tick_value"] / spec["tick_size"] if spec["tick_size"] else 0
+    args = (entry, sl, pip_value, spec["volume_step"], spec["volume_min"], spec["volume_max"])
+    if mode == "Risk % of equity":
+        return RiskManager.calculate_position_size_by_risk(equity, pct, *args)
+    return RiskManager.calculate_position_size_by_amount(amount, *args)
+
+
+def render_order_form(accounts, statuses: Dict[int, Dict[str, Any]]) -> None:
     apply_prefill()
     note = st.session_state.pop("exec_note", None)
     if note:
         st.info(note, icon="🎯")
 
+    targets = choose_targets(accounts)
+    if not targets:
+        st.info("Choose at least one account to send the order to.")
+        return
+    primary = targets[0]
+
     c1, c2, c3 = st.columns([3, 2, 3], vertical_alignment="bottom")
     with c1:
-        symbol = market.symbol_picker(account, key="exec_symbol")
+        symbol = market.symbol_picker(primary, key="exec_symbol")
     with c2:
         side = _segmented("Side", ["BUY", "SELL"], "BUY", "exec_side")
     with c3:
-        kind = _segmented("Order type", list(KINDS), "MARKET", "exec_kind",
-                                    format_func=str.capitalize)
+        kind = _segmented("Order type", list(KINDS), "MARKET", "exec_kind", format_func=str.capitalize)
 
     atr_tf = st.session_state.get("exec_atr_tf", "M15")
-    quote = live_quote(account.id, symbol, atr_tf)
+    quote = live_quote(primary.id, symbol, atr_tf)
     if not quote.get("ok"):
         st.error(quote.get("message", "No price"))
         return
@@ -178,7 +262,10 @@ def render_order_form(account, status: Optional[Dict[str, Any]]) -> None:
     buy = side == "BUY"
     seed_prices(symbol, side, kind, bid, ask, atr, digits)
 
-    live_quote_panel(account.id, symbol, atr_tf, fmt)
+    live_quote_panel(primary.id, symbol, atr_tf, fmt)
+    if len(targets) > 1:
+        st.caption(f"Prices shown are from {market.short_label(primary)}. Each account's own broker price is "
+                   "used when the order is checked and sent.")
 
     # ---- entry
     if kind == "MARKET":
@@ -229,61 +316,107 @@ def render_order_form(account, status: Optional[Dict[str, Any]]) -> None:
             tp = round(tp, digits)
 
     # ---- size
-    pip_value = spec["tick_value"] / spec["tick_size"] if spec["tick_size"] else 0
     v1, v2 = st.columns([2, 3], vertical_alignment="bottom")
     with v1:
         size_mode = _segmented("Position size", SIZE_MODES, "Lots", "exec_size_mode")
-    equity = status["equity"] if status else account.equity
-    currency = status["currency"] if status else (account.currency or "")
-    vol_decimals = len(f"{spec['volume_step']:g}".split(".")[1]) if "." in f"{spec['volume_step']:g}" else 0
+    vol_text = f"{spec['volume_step']:g}"
+    vol_decimals = len(vol_text.split(".")[1]) if "." in vol_text else 0
+    lots = pct = amount = 0.0
+    per_account = " per account" if len(targets) > 1 else ""
     with v2:
         if size_mode == "Lots":
-            volume = st.number_input(
-                f"Volume (lots · min {spec['volume_min']:g}, step {spec['volume_step']:g})",
+            lots = st.number_input(
+                f"Volume{per_account} (lots · min {spec['volume_min']:g}, step {spec['volume_step']:g})",
                 min_value=0.0, value=max(spec["volume_min"], 0.01), step=spec["volume_step"],
                 format=f"%.{max(2, vol_decimals)}f", key="exec_volume")
         elif not sl:
             st.warning("Risk-based sizing needs a stop loss.")
-            volume = 0.0
         elif size_mode == "Risk % of equity":
-            pct = st.number_input("Risk per trade (%)", 0.05, 20.0, 1.0, 0.25, key="exec_risk_pct")
-            volume = RiskManager.calculate_position_size_by_risk(
-                equity, pct, entry, sl, pip_value, spec["volume_step"], spec["volume_min"], spec["volume_max"])
+            pct = st.number_input(f"Risk{per_account} (% of its equity)", 0.05, 20.0, 1.0, 0.25, key="exec_risk_pct")
         else:
-            amount = st.number_input(f"Risk amount ({currency})", 1.0, value=100.0, step=10.0, key="exec_risk_amt")
-            volume = RiskManager.calculate_position_size_by_amount(
-                amount, entry, sl, pip_value, spec["volume_step"], spec["volume_min"], spec["volume_max"])
+            amount = st.number_input(f"Risk amount{per_account} (account currency)", 1.0, value=100.0, step=10.0,
+                                     key="exec_risk_amt")
 
     with st.expander("Advanced"):
         a1, a2 = st.columns(2)
         comment = a1.text_input("Comment (max 31 characters, shown in MT5)", key="exec_comment", max_chars=31)
         deviation = a2.number_input("Max slippage (points, market orders)", 0, 1000, 20, 5, key="exec_deviation")
 
+    # ---- one ticket per target account, sized with that account's equity and symbol specs
+    plans = []
+    for a in targets:
+        status = statuses.get(a.id) or {}
+        equity = status.get("equity", a.equity)
+        currency = status.get("currency", a.currency or "")
+        a_symbol = symbol if a.id == primary.id else market.resolve_symbol(a, symbol)
+        if not a_symbol:
+            plans.append({"account": a, "symbol": "", "currency": currency,
+                          "error": f"This broker doesn't offer {symbol}"})
+            continue
+        q = quote if a.id == primary.id else live_quote(a.id, a_symbol, atr_tf)
+        if not q.get("ok"):
+            plans.append({"account": a, "symbol": a_symbol, "error": q.get("message", "No price"),
+                          "currency": currency})
+            continue
+        a_spec = q["spec"]
+        volume = _size(size_mode, a_spec, equity, entry, sl, lots, pct, amount)
+        pip_value = a_spec["tick_value"] / a_spec["tick_size"] if a_spec["tick_size"] else 0
+        plans.append({
+            "account": a, "symbol": a_symbol, "currency": currency, "equity": equity, "volume": volume,
+            "risk": RiskManager.money_at_risk(volume, entry, sl, pip_value) if sl and volume else None,
+            "reward": RiskManager.money_at_risk(volume, entry, tp, pip_value) if tp and volume else None,
+            "ticket": OrderTicket(a_symbol, side, volume, kind, entry if kind != "MARKET" else 0.0, sl, tp,
+                                  comment, int(deviation)),
+        })
+
     # ---- preview
-    risk_money = RiskManager.money_at_risk(volume, entry, sl, pip_value) if sl and volume else None
-    reward_money = RiskManager.money_at_risk(volume, entry, tp, pip_value) if tp and volume else None
     st.divider()
     p1, p2, p3, p4, p5, p6 = st.columns(6)
     p1.metric("Order", f"{side} {kind.lower()}")
-    p2.metric("Volume", f"{volume:g} lots")
     p3.metric("Entry", ("≈ " if kind == "MARKET" else "") + fmt % entry)
     p4.metric("Stop loss", fmt % sl if sl else "none")
     p5.metric("Take profit", fmt % tp if tp else "none")
-    if risk_money is not None:
-        p6.metric("Risk", f"{risk_money:,.2f} {currency}",
-                  f"{risk_money / equity:.2%} of equity" if equity else None, delta_color="off")
+    ready = [p for p in plans if "ticket" in p]
+    if len(targets) == 1 and ready:
+        p = ready[0]
+        p2.metric("Volume", f"{p['volume']:g} lots")
+        if p["risk"] is not None:
+            p6.metric("Risk", f"{p['risk']:,.2f} {p['currency']}",
+                      f"{p['risk'] / p['equity']:.2%} of equity" if p["equity"] else None, delta_color="off")
+        else:
+            p6.metric("Risk", "unlimited" if p["volume"] else "—", help="No stop loss set")
+        if p["reward"] is not None and p["risk"]:
+            st.caption(f"Target pays {p['reward']:,.2f} {p['currency']} · "
+                       f"reward:risk {p['reward'] / p['risk']:.2f} : 1")
     else:
-        p6.metric("Risk", "unlimited" if volume else "—", help="No stop loss set")
-    if reward_money is not None and risk_money:
-        st.caption(f"Target pays {reward_money:,.2f} {currency} · reward:risk {reward_money / risk_money:.2f} : 1")
+        p2.metric("Accounts", len(targets))
+        total_risk = sum(p["risk"] or 0 for p in ready)
+        p6.metric("Risk", "per account" if sl else "unlimited", help="See the table below")
+        st.dataframe(pd.DataFrame([{
+            "Account": market.short_label(p["account"]),
+            "Symbol": p.get("symbol", ""),
+            "Volume (lots)": p.get("volume"),
+            "Risk": p.get("risk"),
+            "Risk % equity": (p["risk"] / p["equity"] * 100) if p.get("risk") and p.get("equity") else None,
+            "Reward": p.get("reward"),
+            "Currency": p["currency"],
+            "Note": p.get("error", ""),
+        } for p in plans]), hide_index=True, width="stretch", column_config={
+            "Risk": st.column_config.NumberColumn(format="%,.2f"),
+            "Reward": st.column_config.NumberColumn(format="%,.2f"),
+            "Risk % equity": st.column_config.NumberColumn(format="%.2f%%"),
+        })
+        if total_risk and len({p["currency"] for p in ready}) == 1:
+            st.caption(f"Combined risk if every stop is hit: {total_risk:,.2f} {ready[0]['currency']}")
 
-    ticket = OrderTicket(symbol, side, volume, kind, entry if kind != "MARKET" else 0.0, sl, tp, comment,
-                         int(deviation))
+    can_send = bool(ready) and all(p["volume"] > 0 for p in ready)
     b1, b2, _ = st.columns([1.3, 1, 3])
-    if b1.button("🔍 Review & send", type="primary", width="stretch", disabled=volume <= 0):
-        review_dialog(account.id, ticket, currency)
+    label = "🔍 Review & send" if len(targets) == 1 else f"🔍 Review & send to {len(targets)} accounts"
+    if b1.button(label, type="primary", width="stretch", disabled=not can_send):
+        review_dialog(plans)
     if b2.button("↺ Reset form", width="stretch"):
-        for key in [k for k in st.session_state if str(k).startswith("exec_") and k != "exec_symbol"]:
+        for key in [k for k in st.session_state
+                    if str(k).startswith("exec_") and k not in ("exec_symbol", "exec_accounts", "exec_targets")]:
             del st.session_state[key]
         st.rerun()
 
@@ -303,30 +436,88 @@ def live_quote_panel(account_id: int, symbol: str, atr_tf: str, fmt: str) -> Non
     panel()
 
 
+def _title(ticket: OrderTicket, volume: Optional[float] = None) -> str:
+    kind = "" if ticket.kind == "MARKET" else ticket.kind.lower() + " "
+    return f"{ticket.side} {kind}{(volume if volume is not None else ticket.volume):g} {ticket.symbol}"
+
+
+def _group_title(items) -> str:
+    """'BUY XAUUSD / GOLD' for one order placed under each broker's symbol name"""
+    tickets = [c["ticket"] for c in items if c.get("ticket")]
+    t = tickets[0]
+    kind = "" if t.kind == "MARKET" else t.kind.lower() + " "
+    symbols = " / ".join(dict.fromkeys(x.symbol for x in tickets))
+    return f"{t.side} {kind}{symbols}"
+
+
+def _signature(plans) -> tuple:
+    return tuple((p["account"].id, p.get("ticket")) for p in plans)
+
+
 @st.dialog("Review order", width="large")
-def review_dialog(account_id: int, ticket: OrderTicket, currency: str) -> None:
+def review_dialog(plans: List[Dict[str, Any]]) -> None:
     result_key = "exec_dialog_result"
     sent = st.session_state.get(result_key)
-    if sent and sent.get("ticket_obj") == ticket:
-        _show_send_result(sent["result"], ticket)
+    if sent and sent.get("signature") == _signature(plans):
+        _show_send_results(sent["results"])
         if st.button("Close", type="primary", width="stretch"):
             st.session_state.pop(result_key, None)
             st.rerun()
         return
 
-    with st.spinner("Asking the broker to check the order..."):
-        check = OrderExecutor.check_order(ticket, *_login(account_id))
+    with st.spinner("Asking each broker to check the order..."):
+        checks = []
+        for p in plans:
+            if "ticket" not in p:
+                checks.append({**p, "check": {"ok": False, "message": p.get("error", "No price")}})
+            else:
+                checks.append({**p, "check": OrderExecutor.check_order(p["ticket"], *_login(p["account"].id))})
+    passed = [c for c in checks if c["check"].get("ok")]
 
-    title = f"{ticket.side} {'' if ticket.kind == 'MARKET' else ticket.kind.lower() + ' '}{check.get('volume', ticket.volume):g} {ticket.symbol}"
-    st.subheader(title)
+    if len(checks) == 1:
+        if not _show_single_check(checks[0]):
+            return
+    else:
+        _show_multi_check(checks)
+        if not passed:
+            st.caption("Nothing was sent. Close this, adjust the order and review again.")
+            return
+
+    title = _title(checks[0]["ticket"], passed[0]["check"]["volume"]) if len(checks) == 1 else \
+        f"{_group_title(passed)} on {len(passed)} account{'s' if len(passed) > 1 else ''}"
+    c1, c2 = st.columns(2)
+    if c1.button(f"✅ Send {title}", type="primary", width="stretch"):
+        results = []
+        with st.spinner("Sending to MT5..."):
+            for c in passed:
+                aid = c["account"].id
+                result = OrderExecutor.send_order(aid, c["ticket"], *_login(aid))
+                results.append({"account": c["account"], "ticket_obj": c["ticket"], "result": result})
+        _clear_caches()
+        _refresh_journal([r["account"].id for r in results if r["result"].get("ok")])
+        ok = [r for r in results if r["result"].get("ok")]
+        if len(ok) == len(results):
+            st.session_state.exec_flash = ("success", f"{title}: sent" if len(results) > 1 else
+                                           f"{title} {'placed' if c['ticket'].kind != 'MARKET' else 'filled'} · "
+                                           f"ticket #{ok[0]['result'].get('ticket')}")
+        else:
+            st.session_state.exec_flash = ("error", f"{len(ok)} of {len(results)} orders went through. "
+                                                    "See the order log for the reasons.")
+        st.session_state[result_key] = {"signature": _signature(plans), "results": results}
+        st.rerun(scope="fragment")
+    if c2.button("Cancel", width="stretch"):
+        st.rerun()
+
+
+def _show_single_check(c: Dict[str, Any]) -> bool:
+    check, ticket, currency = c["check"], c["ticket"], c["currency"]
+    st.subheader(_title(ticket, check.get("volume")))
     if not check.get("ok"):
         for err in check.get("errors") or [check.get("message", "Rejected")]:
             st.error(err, icon="⛔")
         st.caption("Nothing was sent. Close this, adjust the order and review again.")
-        return
-
-    digits = check["spec"]["digits"]
-    f = f".{digits}f"
+        return False
+    f = f".{check['spec']['digits']}f"
     c1, c2, c3 = st.columns(3)
     c1.metric("Entry", ("≈ " if ticket.kind == "MARKET" else "") + format(check["entry"], f))
     c2.metric("Stop loss", format(check["sl"], f) if check["sl"] else "none")
@@ -334,52 +525,90 @@ def review_dialog(account_id: int, ticket: OrderTicket, currency: str) -> None:
     c1, c2, c3 = st.columns(3)
     margin_label = "Margin (on fill)" if check.get("margin_on_fill") else "Margin required"
     c1.metric(margin_label, f"{check['margin']:,.2f} {currency}" if check.get("margin") is not None else "—")
-    c2.metric("Loss at SL", f"{check['loss_at_sl']:,.2f} {currency}" if check.get("loss_at_sl") is not None else "no stop")
-    c3.metric("Profit at TP", f"{check['profit_at_tp']:,.2f} {currency}" if check.get("profit_at_tp") is not None else "no target")
+    c2.metric("Loss at SL", f"{check['loss_at_sl']:,.2f} {currency}" if check.get("loss_at_sl") is not None
+              else "no stop")
+    c3.metric("Profit at TP", f"{check['profit_at_tp']:,.2f} {currency}" if check.get("profit_at_tp") is not None
+              else "no target")
     if ticket.kind == "MARKET":
         st.caption(f"Fills at the market price when sent (now bid {format(check['bid'], f)} / ask "
                    f"{format(check['ask'], f)}), within {ticket.deviation} points of slippage.")
     st.success("Broker check passed: this order is valid and there's enough margin.", icon="✅")
-
-    c1, c2 = st.columns(2)
-    if c1.button(f"✅ Send {title}", type="primary", width="stretch"):
-        with st.spinner("Sending to MT5..."):
-            result = OrderExecutor.send_order(account_id, ticket, *_login(account_id))
-        verb = "placed" if ticket.kind != "MARKET" else "filled"
-        _after_action(account_id, result,
-                      f"{title} {verb} at {format(result.get('price') or 0, f)} · ticket #{result.get('ticket')}")
-        st.session_state[result_key] = {"ticket_obj": ticket, "result": result}
-        st.rerun(scope="fragment")
-    if c2.button("Cancel", width="stretch"):
-        st.rerun()
+    return True
 
 
-def _show_send_result(result: Dict[str, Any], ticket: OrderTicket) -> None:
-    if result.get("ok"):
-        f = f".{result.get('spec', {}).get('digits', 5)}f"
-        st.success(f"{'Order placed' if ticket.kind != 'MARKET' else 'Filled'}: ticket #{result.get('ticket')} · "
-                   f"{result.get('volume'):g} lots at {format(result.get('price') or 0, f)}", icon="✅")
+def _show_multi_check(checks: List[Dict[str, Any]]) -> None:
+    first = next((c for c in checks if c.get("ticket")), None)
+    if first:
+        st.subheader(f"{_group_title(checks)} on {len(checks)} accounts")
+    rows = []
+    for c in checks:
+        chk = c["check"]
+        f = f".{chk['spec']['digits']}f" if chk.get("spec") else ".5f"
+        rows.append({
+            "Account": market.short_label(c["account"]),
+            "Symbol": c.get("symbol", ""),
+            "Check": "✅ passed" if chk.get("ok") else f"⛔ {chk.get('message', 'Rejected')}",
+            "Volume": chk.get("volume"),
+            "Entry": format(chk["entry"], f) if chk.get("entry") else "",
+            "Margin": chk.get("margin"),
+            "Loss at SL": chk.get("loss_at_sl"),
+            "Profit at TP": chk.get("profit_at_tp"),
+            "Currency": c["currency"],
+        })
+    money = st.column_config.NumberColumn(format="%,.2f")
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",
+                 column_config={"Margin": money, "Loss at SL": money, "Profit at TP": money})
+    passed = sum(1 for c in checks if c["check"].get("ok"))
+    if passed == len(checks):
+        st.success("Every broker check passed.", icon="✅")
+    elif passed:
+        st.warning(f"{len(checks) - passed} account(s) failed the check and will be skipped. "
+                   f"Sending goes to the {passed} that passed.", icon="⚠️")
+
+
+def _show_send_results(results: List[Dict[str, Any]]) -> None:
+    for r in results:
+        res, ticket = r["result"], r["ticket_obj"]
+        who = market.short_label(r["account"])
+        if res.get("ok"):
+            f = f".{res.get('spec', {}).get('digits', 5)}f"
+            st.success(f"**{who}**: {'order placed' if ticket.kind != 'MARKET' else 'filled'} · "
+                       f"ticket #{res.get('ticket')} · {res.get('volume'):g} lots at "
+                       f"{format(res.get('price') or 0, f)}", icon="✅")
+        else:
+            st.error(f"**{who}**: {res.get('message', 'Rejected')}", icon="❌")
+    if any(r["result"].get("ok") for r in results):
         st.caption("Your trade journal has been refreshed.")
-    else:
-        st.error(result.get("message", "Rejected"), icon="❌")
 
 
 # =========================
 # OPEN POSITIONS
 # =========================
-def render_positions(account) -> None:
+def _collect(accounts, fetch) -> List[Dict[str, Any]]:
+    rows = []
+    for a in accounts:
+        for item in fetch(a.id) or []:
+            rows.append({**item, "account_id": a.id, "account_name": market.short_label(a)})
+    return rows
+
+
+def render_positions(accounts) -> None:
+    multi = len(accounts) > 1
     c1, c2 = st.columns([4, 1])
     if c2.button("🔄 Refresh", key="pos_refresh", width="stretch"):
         live_positions.clear()
-    positions = live_positions(account.id)
+    positions = _collect(accounts, live_positions)
     if not positions:
-        st.info("No open positions.")
+        st.info("No open positions" + (" on the selected accounts." if multi else "."))
         return
 
     total = sum(p["profit"] + p["swap"] for p in positions)
-    c1.markdown(f"**{len(positions)} open** · floating P/L **{total:+,.2f}**")
+    currencies = {a.currency for a in accounts}
+    floating = f" · floating P/L **{total:+,.2f}**" if len(currencies) == 1 else ""
+    c1.markdown(f"**{len(positions)} open**{floating}")
 
     df = pd.DataFrame([{
+        **({"Account": p["account_name"]} if multi else {}),
         "Ticket": p["ticket"], "Symbol": p["symbol"], "Side": p["side"], "Volume": p["volume"],
         "Open price": p["price_open"], "Current": p["price_current"],
         "SL": p["sl"] or None, "TP": p["tp"] or None, "Swap": p["swap"], "Profit": p["profit"],
@@ -388,34 +617,44 @@ def render_positions(account) -> None:
     selection = st.dataframe(
         df, hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row", key="pos_table",
         column_config={
+            "Ticket": st.column_config.NumberColumn(format="%d"),
             "Profit": st.column_config.NumberColumn(format="%+,.2f"),
             "Swap": st.column_config.NumberColumn(format="%+,.2f"),
             "Opened": st.column_config.DatetimeColumn(format="YYYY-MM-DD HH:mm"),
         },
     )
     rows = selection.selection.rows if selection else []
-    if not rows:
+    if not rows or rows[0] >= len(positions):
         st.caption("Select a position to close it or change its stop loss / take profit.")
     else:
-        manage_position(account, positions[rows[0]])
+        manage_position(positions[rows[0]], multi)
 
     st.divider()
-    with st.popover("⛔ Close all positions"):
-        st.write(f"Close all **{len(positions)}** positions at market (floating P/L {total:+,.2f})?")
+    scope = f" on {len(accounts)} accounts" if multi else ""
+    with st.popover(f"⛔ Close all positions{scope}"):
+        st.write(f"Close all **{len(positions)}** positions{scope} at market?")
         if st.button("Yes, close everything", type="primary", key="close_all_yes"):
-            results = OrderExecutor.close_all(account.id, None, *_login(account.id))
+            results = []
+            for a in accounts:
+                results += [{**r, "account": a} for r in OrderExecutor.close_all(a.id, None, *_login(a.id))]
             failed = [r for r in results if not r.get("ok")]
-            _after_action(account.id, {"ok": not failed, "message": "; ".join(
-                f"#{r['ticket']}: {r['message']}" for r in failed)},
-                f"Closed {len(results) - len(failed)} of {len(results)} positions")
+            _clear_caches()
+            _refresh_journal([a.id for a in accounts])
+            if failed:
+                st.session_state.exec_flash = ("error", "; ".join(
+                    f"{market.short_label(r['account'])} #{r['ticket']}: {r['message']}" for r in failed))
+            else:
+                st.session_state.exec_flash = ("success", f"Closed {len(results)} position(s)")
             st.rerun()
 
 
-def manage_position(account, p: Dict[str, Any]) -> None:
+def manage_position(p: Dict[str, Any], multi: bool) -> None:
+    account_id = p["account_id"]
     fmt = f"%.{p['digits']}f"
     step = float(f"{10 ** -p['digits'] * 10:.{p['digits']}f}")
-    st.markdown(f"**#{p['ticket']} · {p['side']} {p['volume']:g} {p['symbol']}** opened at {fmt % p['price_open']}, "
-                f"P/L {p['profit']:+,.2f}")
+    who = f"{p['account_name']} · " if multi else ""
+    st.markdown(f"**{who}#{p['ticket']} · {p['side']} {p['volume']:g} {p['symbol']}** opened at "
+                f"{fmt % p['price_open']}, P/L {p['profit']:+,.2f}")
     c1, c2 = st.columns(2)
     with c1, st.container(border=True):
         st.markdown("**Close**")
@@ -423,8 +662,8 @@ def manage_position(account, p: Dict[str, Any]) -> None:
                               key=f"close_vol_{p['ticket']}")
         label = "Close position" if vol >= p["volume"] else f"Close {vol:g} of {p['volume']:g} lots"
         if st.button(f"✖ {label}", type="primary", key=f"close_{p['ticket']}", disabled=vol <= 0):
-            result = OrderExecutor.close_position(account.id, p["ticket"], vol, *_login(account.id))
-            _after_action(account.id, result, f"#{p['ticket']} closed {vol:g} lots at {result.get('price')}")
+            result = OrderExecutor.close_position(account_id, p["ticket"], vol, *_login(account_id))
+            _after_action(account_id, result, f"#{p['ticket']} closed {vol:g} lots at {result.get('price')}")
             st.rerun()
     with c2, st.container(border=True):
         st.markdown("**Stop loss / take profit** (0 removes it)")
@@ -433,70 +672,80 @@ def manage_position(account, p: Dict[str, Any]) -> None:
         tp = s2.number_input("TP", 0.0, value=float(p["tp"]), step=step, format=fmt, key=f"mod_tp_{p['ticket']}")
         b1, b2 = st.columns(2)
         if b1.button("Update SL/TP", key=f"mod_{p['ticket']}", width="stretch"):
-            result = OrderExecutor.modify_position(p["ticket"], sl or None, tp or None, *_login(account.id))
-            _after_action(account.id, result, f"#{p['ticket']} SL/TP updated")
+            result = OrderExecutor.modify_position(p["ticket"], sl or None, tp or None, *_login(account_id))
+            _after_action(account_id, result, f"#{p['ticket']} SL/TP updated")
             st.rerun()
         in_profit = (p["side"] == "BUY" and p["price_current"] > p["price_open"]) or \
                     (p["side"] == "SELL" and p["price_current"] < p["price_open"])
         if b2.button("Move SL to break-even", key=f"be_{p['ticket']}", width="stretch", disabled=not in_profit,
                      help="Only when the position is in profit"):
-            result = OrderExecutor.modify_position(p["ticket"], p["price_open"], p["tp"] or None, *_login(account.id))
-            _after_action(account.id, result, f"#{p['ticket']} stop moved to break-even")
+            result = OrderExecutor.modify_position(p["ticket"], p["price_open"], p["tp"] or None, *_login(account_id))
+            _after_action(account_id, result, f"#{p['ticket']} stop moved to break-even")
             st.rerun()
 
 
 # =========================
 # PENDING ORDERS
 # =========================
-def render_pending(account) -> None:
+def render_pending(accounts) -> None:
+    multi = len(accounts) > 1
     c1, c2 = st.columns([4, 1])
     if c2.button("🔄 Refresh", key="pend_refresh", width="stretch"):
         live_pending.clear()
-    orders = live_pending(account.id)
+    orders = _collect(accounts, live_pending)
     if not orders:
-        st.info("No pending orders.")
+        st.info("No pending orders" + (" on the selected accounts." if multi else "."))
         return
     c1.markdown(f"**{len(orders)} pending order{'s' if len(orders) != 1 else ''}**")
 
     df = pd.DataFrame([{
+        **({"Account": o["account_name"]} if multi else {}),
         "Ticket": o["ticket"], "Symbol": o["symbol"], "Type": o["kind"], "Volume": o["volume_current"],
         "Entry": o["price_open"], "Current": o["price_current"], "SL": o["sl"] or None, "TP": o["tp"] or None,
         "Placed": o["time"],
     } for o in orders])
     selection = st.dataframe(df, hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row",
-                             key="pend_table",
-                             column_config={"Placed": st.column_config.DatetimeColumn(format="YYYY-MM-DD HH:mm")})
+                             key="pend_table", column_config={
+                                 "Ticket": st.column_config.NumberColumn(format="%d"),
+                                 "Placed": st.column_config.DatetimeColumn(format="YYYY-MM-DD HH:mm")})
     rows = selection.selection.rows if selection else []
-    if not rows:
+    if not rows or rows[0] >= len(orders):
         st.caption("Select an order to cancel or modify it.")
         return
 
     o = orders[rows[0]]
+    account_id = o["account_id"]
     fmt = f"%.{o['digits']}f"
     step = float(f"{10 ** -o['digits'] * 10:.{o['digits']}f}")
-    st.markdown(f"**#{o['ticket']} · {o['kind']} {o['volume_current']:g} {o['symbol']}** at {fmt % o['price_open']}")
+    who = f"{o['account_name']} · " if multi else ""
+    st.markdown(f"**{who}#{o['ticket']} · {o['kind']} {o['volume_current']:g} {o['symbol']}** at "
+                f"{fmt % o['price_open']}")
     c1, c2, c3, c4 = st.columns(4, vertical_alignment="bottom")
     price = c1.number_input("Entry", 0.0, value=float(o["price_open"]), step=step, format=fmt, key=f"pe_{o['ticket']}")
     sl = c2.number_input("SL (0 = none)", 0.0, value=float(o["sl"]), step=step, format=fmt, key=f"ps_{o['ticket']}")
     tp = c3.number_input("TP (0 = none)", 0.0, value=float(o["tp"]), step=step, format=fmt, key=f"pt_{o['ticket']}")
     if c4.button("Update order", key=f"pm_{o['ticket']}", width="stretch"):
-        result = OrderExecutor.modify_pending(o["ticket"], price, sl or None, tp or None, *_login(account.id))
-        _after_action(account.id, result, f"Order #{o['ticket']} updated")
+        result = OrderExecutor.modify_pending(o["ticket"], price, sl or None, tp or None, *_login(account_id))
+        _after_action(account_id, result, f"Order #{o['ticket']} updated")
         st.rerun()
     if st.button(f"🗑 Cancel order #{o['ticket']}", key=f"pc_{o['ticket']}"):
-        result = OrderExecutor.cancel_pending(o["ticket"], *_login(account.id))
-        _after_action(account.id, result, f"Order #{o['ticket']} cancelled")
+        result = OrderExecutor.cancel_pending(o["ticket"], *_login(account_id))
+        _after_action(account_id, result, f"Order #{o['ticket']} cancelled")
         st.rerun()
 
 
 # =========================
 # ORDER LOG
 # =========================
-def render_order_history(account) -> None:
-    orders = OrderExecutor.get_order_history(account.id, limit=500)
+def render_order_history(accounts) -> None:
+    multi = len(accounts) > 1
+    orders = []
+    for a in accounts:
+        orders += [{**o, "account_name": market.short_label(a)} for o in OrderExecutor.get_order_history(a.id, 500)]
     if not orders:
         st.info("No orders sent from this app yet.")
         return
+    orders.sort(key=lambda o: (o["created_at"], o["id"]), reverse=True)
 
     c1, c2, c3 = st.columns(3)
     statuses = c1.multiselect("Status", list(STATUS_ICON), default=list(STATUS_ICON), key="hist_status",
@@ -514,6 +763,7 @@ def render_order_history(account) -> None:
         if symbol and symbol not in o["symbol"]:
             continue
         rows.append({
+            **({"Account": o["account_name"]} if multi else {}),
             "Time (UTC)": created, "Symbol": o["symbol"], "Type": o["order_type"], "Volume": o["volume"],
             "Price": o["price"] or None, "Status": STATUS_ICON.get(o["status"], o["status"]),
             "Ticket": o["mt5_ticket"], "Message": o["error_message"] or "",
@@ -538,28 +788,36 @@ def main():
     """Execution page"""
     st.title("⚡ Order Execution")
 
-    account = market.account_picker("exec_account")
-    if not account:
+    accounts = market.accounts_picker(
+        "exec_accounts", label="Accounts",
+        help="Accounts to view (status, positions, pending orders, log). "
+             "You choose which of them receive a new order in the order form.")
+    if not accounts:
+        if AccountService.get_all_accounts():
+            st.info("Choose at least one account.")
         return
-    if not _creds(account.id):
-        st.error("This account has no MT5 login on record. Re-link it from 💼 Accounts → Quick Connect.")
+    missing = [a for a in accounts if not _creds(a.id)]
+    for a in missing:
+        st.error(f"{market.short_label(a)} has no MT5 login on record. Re-link it from 💼 Accounts → Quick Connect.")
+    accounts = [a for a in accounts if a not in missing]
+    if not accounts:
         return
 
     show_flash()
-    status = render_status(account)
+    statuses = render_status(accounts)
 
-    n_pos = len(live_positions(account.id) or [])
-    n_pend = len(live_pending(account.id) or [])
+    n_pos = sum(len(live_positions(a.id) or []) for a in accounts)
+    n_pend = sum(len(live_pending(a.id) or []) for a in accounts)
     tab1, tab2, tab3, tab4 = st.tabs(["📝 New order", f"📂 Positions ({n_pos})", f"⏳ Pending ({n_pend})",
                                       "📜 Order log"])
     with tab1:
-        render_order_form(account, status)
+        render_order_form(accounts, statuses)
     with tab2:
-        render_positions(account)
+        render_positions(accounts)
     with tab3:
-        render_pending(account)
+        render_pending(accounts)
     with tab4:
-        render_order_history(account)
+        render_order_history(accounts)
 
 
 if __name__ == "__main__":

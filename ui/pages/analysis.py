@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Tuple
 import pandas as pd
 import streamlit as st
 
+from core.account import AccountRepository
 from services.indicator_service import INDICATORS, OVERLAYS, PANELS, IndicatorService, TIMEFRAMES
 from services.signal_service import SignalService
 from services.trade_service import TradeService
@@ -68,8 +69,19 @@ def render_controls(account) -> Dict[str, Any]:
         show_trades = t2.toggle("My trades", value=True, key="analysis_trades",
                                 help="Mark your journal entries and exits on the chart")
 
+    trade_accounts = [account.id]
+    others = AccountRepository.get_all()
+    p1, p2 = st.columns([1, 3], vertical_alignment="center")
+    if show_trades and len(others) > 1:
+        by_id = {a.id: a for a in others}
+        trade_accounts = p2.multiselect(
+            "Mark trades from", list(by_id), default=list(by_id), key="analysis_trade_accounts",
+            format_func=lambda i: market.short_label(by_id[i]), label_visibility="collapsed",
+            placeholder="Mark trades from…",
+            help="Show entries and exits from one or several accounts (matched across broker symbol names)")
+
     params: Dict[str, Dict[str, Any]] = {}
-    with st.popover("⚙️ Indicator settings", width="content"):
+    with p1.popover("⚙️ Indicator settings", width="content"):
         m1, m2 = st.columns(2)
         ema_text = m1.text_input("EMA periods", "20, 50", key="analysis_ema")
         sma_text = m2.text_input("SMA periods", "200", key="analysis_sma")
@@ -91,6 +103,7 @@ def render_controls(account) -> Dict[str, Any]:
     )
     return {
         "symbol": symbol, "timeframe": timeframe, "bars": bars, "live": live, "show_trades": show_trades,
+        "trade_accounts": trade_accounts,
         "overlays": specs_overlay, "panels": [(k, params.get(k, {})) for k in panels], "params": params,
     }
 
@@ -151,10 +164,17 @@ def render_chart(account, cfg: Dict[str, Any]) -> None:
     digits = int(fmt[2:-1])
     render_snapshot(df, fmt)
 
-    trades = None
+    trades, names = None, None
     if cfg["show_trades"]:
-        trades = [t for t in TradeService.get_trades_by_symbol(account.id, cfg["symbol"])]
-    fig = build_analysis_chart(df, cfg["symbol"], cfg["overlays"], cfg["panels"], digits, trades)
+        trades = []
+        for account_id in cfg["trade_accounts"]:
+            other = AccountRepository.get_by_id(account_id)
+            symbol = cfg["symbol"] if account_id == account.id else market.resolve_symbol(other, cfg["symbol"])
+            if other and symbol:
+                trades += TradeService.get_trades_by_symbol(account_id, symbol)
+        names = {i: market.short_label(AccountRepository.get_by_id(i)) for i in cfg["trade_accounts"]} \
+            if len(cfg["trade_accounts"]) > 1 else None
+    fig = build_analysis_chart(df, cfg["symbol"], cfg["overlays"], cfg["panels"], digits, trades, names=names)
     st.plotly_chart(fig, theme=None, width="stretch", key="analysis_chart")
     if cfg["live"]:
         st.caption(f"🔴 Live · updated {pd.Timestamp.now().strftime('%H:%M:%S')}")

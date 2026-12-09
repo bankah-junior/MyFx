@@ -261,18 +261,22 @@ def render_scanner_tab(account, settings) -> None:
 # HISTORY
 # =========================
 def render_signal_history(account) -> None:
-    c1, c2 = st.columns([3, 1])
+    from core.account import AccountRepository
+    all_accounts = {a.id: a for a in AccountRepository.get_all()}
+    c1, c2 = st.columns([2, 3])
     symbol_filter = c1.text_input("Filter by symbol", placeholder="All symbols", key="hist_symbol").upper().strip()
-    only_account = c2.toggle("This account only", value=True, key="hist_account_only")
+    chosen = c2.multiselect("Accounts", list(all_accounts), default=[account.id], key="hist_accounts",
+                            format_func=lambda i: market.short_label(all_accounts[i]),
+                            placeholder="All accounts")
 
     query = "SELECT * FROM signals WHERE 1=1"
     params: List[Any] = []
     if symbol_filter:
         query += " AND symbol = ?"
         params.append(symbol_filter)
-    if only_account:
-        query += " AND account_id = ?"
-        params.append(account.id)
+    if chosen:
+        query += f" AND account_id IN ({','.join('?' * len(chosen))})"
+        params.extend(chosen)
     query += " ORDER BY created_at DESC LIMIT 200"
 
     with db_manager.get_connection() as conn:
@@ -284,6 +288,8 @@ def render_signal_history(account) -> None:
 
     df = pd.DataFrame([{
         "ID": r["id"],
+        **({"Account": market.short_label(all_accounts[r["account_id"]])
+            if r["account_id"] in all_accounts else "?"} if len(chosen) != 1 else {}),
         "Saved": pd.Timestamp(r["created_at"]),
         "Symbol": r["symbol"],
         "Signal": f"{SIGNAL_ICON.get(r['signal_type'], '')} {r['signal_type']}",

@@ -16,8 +16,6 @@ from ui.components import viz
 
 Spec = Tuple[str, Dict[str, Any]]  # (indicator key, params)
 
-BAND_FILL = "rgba(156,156,156,0.08)"
-MUTED = "#9c9c9c"
 
 
 def _x(df: pd.DataFrame) -> List[str]:
@@ -43,7 +41,7 @@ def _add_overlay(fig, df, x, key, params, color, fmt):
         upper, middle, lower = values.columns
         fig.add_trace(_line(x, values[upper], upper, color, 1, "dot", fmt), row=1, col=1)
         fig.add_trace(_line(x, values[lower], lower, color, 1, "dot", fmt, showlegend=False,
-                            fill="tonexty", fillcolor=BAND_FILL), row=1, col=1)
+                            fill="tonexty", fillcolor=viz.BAND_FILL), row=1, col=1)
         fig.add_trace(_line(x, values[middle], middle, color, 1, fmt=fmt, showlegend=False), row=1, col=1)
 
     elif key == "psar":
@@ -65,7 +63,7 @@ def _add_overlay(fig, df, x, key, params, color, fmt):
         fig.add_trace(_line(x, values["Kijun"], "Kijun", viz.SERIES[1], 1.5, fmt=fmt), row=1, col=1)
         fig.add_trace(_line(x, values["Senkou A"], "Senkou A", viz.CANDLE_UP, 1, fmt=fmt), row=1, col=1)
         fig.add_trace(_line(x, values["Senkou B"], "Cloud", viz.CANDLE_DOWN, 1, fmt=fmt,
-                            fill="tonexty", fillcolor="rgba(156,156,156,0.12)"), row=1, col=1)
+                            fill="tonexty", fillcolor=viz.CLOUD_FILL), row=1, col=1)
     else:
         for i, col in enumerate(values.columns):
             fig.add_trace(_line(x, values[col], col, viz.SERIES[i % len(viz.SERIES)], fmt=fmt), row=1, col=1)
@@ -107,8 +105,11 @@ def _add_panel(fig, df, x, key, params, row):
         fig.update_yaxes(range=[-100, 0], row=row, col=1)
 
 
-def _add_trades(fig, df, x, trades, fmt):
+def _add_trades(fig, df, x, trades, fmt, names=None):
     """Mark journal entries/exits that fall inside the chart window"""
+    def who(t):
+        return f"{names.get(t.account_id, '')} " if names else ""
+
     if not trades:
         return
     times = df["time"].to_numpy()
@@ -125,17 +126,17 @@ def _add_trades(fig, df, x, trades, fmt):
         if t.open_time and start <= t.open_time <= end + bar:
             xs, ys, txt = entries[t.direction]
             xs.append(bar_index(t.open_time)); ys.append(t.open_price)
-            txt.append(f"#{t.ticket} {t.direction} {t.volume} @ {format(t.open_price, fmt)}")
+            txt.append(f"{who(t)}#{t.ticket} {t.direction} {t.volume} @ {format(t.open_price, fmt)}")
         if t.is_closed and t.close_time and start <= t.close_time <= end + bar:
             exits[0].append(bar_index(t.close_time)); exits[1].append(t.close_price)
-            exits[2].append(f"#{t.ticket} closed {t.net_profit:+,.2f}")
+            exits[2].append(f"{who(t)}#{t.ticket} closed {t.net_profit:+,.2f}")
 
     for side, symbol, colour in (("BUY", "triangle-up", viz.PROFIT), ("SELL", "triangle-down", viz.LOSS)):
         xs, ys, txt = entries[side]
         if xs:
             fig.add_trace(go.Scatter(x=xs, y=ys, mode="markers", name=f"My {side.lower()}s",
                                      marker=dict(symbol=symbol, size=11, color=colour,
-                                                 line=dict(color="#191919", width=2)),
+                                                 line=dict(color=viz.SURFACE, width=2)),
                                      text=txt, hovertemplate="%{text}<extra></extra>"), row=1, col=1)
     if exits[0]:
         fig.add_trace(go.Scatter(x=exits[0], y=exits[1], mode="markers", name="My exits",
@@ -144,7 +145,7 @@ def _add_trades(fig, df, x, trades, fmt):
 
 
 def build_analysis_chart(df: pd.DataFrame, symbol: str, overlays: List[Spec], panels: List[Spec],
-                         digits: int = 5, trades=None, height: int = 560) -> go.Figure:
+                         digits: int = 5, trades=None, height: int = 560, names=None) -> go.Figure:
     """Price chart with overlays, plus one synced panel per oscillator"""
     fmt = f".{digits}f"
     rows = 1 + len(panels)
@@ -165,12 +166,12 @@ def build_analysis_chart(df: pd.DataFrame, symbol: str, overlays: List[Spec], pa
 
     line_slot = 0
     for key, params in overlays:
-        colour = viz.SERIES[line_slot % len(viz.SERIES)] if key in ("sma", "ema") else MUTED
+        colour = viz.SERIES[line_slot % len(viz.SERIES)] if key in ("sma", "ema") else viz.INK_2
         if key in ("sma", "ema"):
             line_slot += 1
         _add_overlay(fig, df, x, key, params, colour, fmt)
 
-    _add_trades(fig, df, x, trades, fmt)
+    _add_trades(fig, df, x, trades, fmt, names)
 
     for i, (key, params) in enumerate(panels, start=2):
         _add_panel(fig, df, x, key, params, i)
