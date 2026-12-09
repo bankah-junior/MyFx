@@ -29,6 +29,8 @@ class DatabaseManager:
         """Context manager for database connections"""
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
+        # SQLite ignores ON DELETE CASCADE unless this is switched on per connection
+        conn.execute("PRAGMA foreign_keys = ON")
         try:
             yield conn
             conn.commit()
@@ -179,6 +181,21 @@ class DatabaseManager:
                     except Exception as e:
                         if "duplicate column name" not in str(e).lower():
                             logger.error(f"Failed to add {column} column: {e}")
+
+            cursor.execute("PRAGMA user_version")
+            version = cursor.fetchone()[0]
+
+            if version < 1:
+                # v1: trades used to be stored one row per MT5 *deal* (entry and exit
+                # separately, deposits included). They are now one row per position.
+                # The old rows can't be converted, so clear them; the next sync
+                # re-imports everything from MT5. Also drop trades whose account
+                # was deleted (cascade wasn't enforced before).
+                cursor.execute("DELETE FROM trades")
+                logger.info(f"Migration v1: cleared {cursor.rowcount} deal-based trade rows; re-sync to rebuild")
+                cursor.execute("DELETE FROM orders WHERE account_id NOT IN (SELECT id FROM accounts)")
+                cursor.execute("DELETE FROM signals WHERE account_id IS NOT NULL AND account_id NOT IN (SELECT id FROM accounts)")
+                cursor.execute("PRAGMA user_version = 1")
 
 # Global database manager
 db_manager = DatabaseManager()

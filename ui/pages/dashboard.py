@@ -1,358 +1,234 @@
 """
-Performance Dashboard - Comprehensive trading statistics and analytics
+Performance Dashboard - statistics computed on closed positions (net of costs)
 """
-import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
-import plotly.express as px
-from datetime import datetime, timedelta
+import streamlit as st
+
 from services.account_service import AccountService
 from services.trade_service import TradeService
+from ui.components import viz
 
-def create_equity_curve(trades):
-    """Create equity curve from trades"""
-    if not trades or len(trades) < 1:
-        return None
-    
-    # Sort trades by open time, converting strings to datetime for sorting
-    sorted_trades = sorted(trades, key=lambda x: pd.Timestamp(x.open_time))
-    
-    cumulative_profit = 0
-    equity_data = []
-    
-    for trade in sorted_trades:
-        cumulative_profit += trade.profit
-        # Use close time if available, otherwise open time
-        time_value = trade.close_time or trade.open_time
-        equity_data.append({
-            'time': pd.Timestamp(time_value),
-            'equity': cumulative_profit
-        })
-    
-    if not equity_data:
-        return None
-    
-    df = pd.DataFrame(equity_data)
+WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+
+def trades_frame(trades) -> pd.DataFrame:
+    """Closed trades as a DataFrame, in close-time order"""
+    rows = [
+        {
+            "ticket": t.ticket,
+            "symbol": t.symbol,
+            "direction": t.direction,
+            "open_time": t.open_time,
+            "close_time": t.close_time,
+            "volume": t.volume,
+            "net": t.net_profit,
+        }
+        for t in trades if t.is_closed and t.close_time
+    ]
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        df = df.sort_values("close_time").reset_index(drop=True)
+        df["cum"] = df["net"].cumsum()
+        df["peak"] = df["cum"].cummax().clip(lower=0)
+        df["drawdown"] = df["cum"] - df["peak"]
     return df
 
-def create_profit_loss_chart(trades):
-    """Create profit/loss bar chart"""
-    if not trades or len(trades) < 1:
-        return None
-    
-    # Sort trades by open time, converting strings to datetime for sorting
-    sorted_trades = sorted(trades, key=lambda x: pd.Timestamp(x.open_time))
-    
-    data = []
-    for i, trade in enumerate(sorted_trades):
-        data.append({
-            'Trade': i + 1,
-            'Profit': trade.profit,
-            'Color': 'Green' if trade.profit >= 0 else 'Red'
-        })
-    
-    df = pd.DataFrame(data)
-    
-    fig = px.bar(
-        df,
-        x='Trade',
-        y='Profit',
-        color='Color',
-        color_discrete_map={'Green': 'green', 'Red': 'red'},
-        title='Trade Profit/Loss',
-        labels={'Profit': 'Profit ($)', 'Trade': 'Trade Number'},
-        template='plotly_dark'
-    )
-    
-    fig.add_hline(y=0, line_dash="dash", line_color="gray")
-    
-    return fig
 
-def create_symbol_distribution(trades):
-    """Create symbol distribution pie chart"""
-    if not trades or len(trades) < 1:
-        return None
-    
-    symbol_counts = {}
-    for trade in trades:
-        symbol_counts[trade.symbol] = symbol_counts.get(trade.symbol, 0) + 1
-    
-    fig = px.pie(
-        values=list(symbol_counts.values()),
-        names=list(symbol_counts.keys()),
-        title='Trades by Symbol',
-        template='plotly_dark'
-    )
-    
-    return fig
+def _pf(value) -> str:
+    return "∞" if value == float("inf") else f"{value:.2f}"
 
-def create_win_loss_pie(stats):
-    """Create win/loss ratio pie chart"""
-    if stats['total_trades'] == 0:
-        return None
-    
-    fig = go.Figure(data=[go.Pie(
-        labels=['Wins', 'Losses'],
-        values=[stats['winning_trades'], stats['losing_trades']],
-        marker=dict(colors=['green', 'red']),
-        textposition='inside',
-        textinfo='label+percent'
-    )])
-    
-    fig.update_layout(
-        title='Win/Loss Ratio',
-        template='plotly_dark'
-    )
-    
-    return fig
 
-def create_monthly_performance(trades):
-    """Create monthly performance analysis"""
-    if not trades or len(trades) < 1:
-        return None
-    
-    # Group trades by month
-    monthly_data = {}
-    for trade in trades:
-        # Convert string date to Timestamp, then format as month
-        month = pd.Timestamp(trade.open_time).strftime("%Y-%m")
-        if month not in monthly_data:
-            monthly_data[month] = []
-        monthly_data[month].append(trade)
-    
-    monthly_stats = []
-    for month, month_trades in sorted(monthly_data.items()):
-        profit = sum(t.profit for t in month_trades)
-        win_count = sum(1 for t in month_trades if t.profit > 0)
-        total_count = len(month_trades)
-        
-        monthly_stats.append({
-            'Month': month,
-            'Profit': profit,
-            'Trades': total_count,
-            'Wins': win_count
-        })
-    
-    df = pd.DataFrame(monthly_stats)
-    
-    fig = go.Figure()
-    
-    fig.add_trace(go.Bar(
-        x=df['Month'],
-        y=df['Profit'],
-        name='Profit',
-        marker_color=['green' if p >= 0 else 'red' for p in df['Profit']],
-        text=df['Profit'].round(2),
-        textposition='auto'
+def _duration(seconds: float) -> str:
+    if not seconds:
+        return "-"
+    minutes = seconds / 60
+    if minutes < 60:
+        return f"{minutes:.0f} min"
+    hours = minutes / 60
+    return f"{hours:.1f} h" if hours < 48 else f"{hours / 24:.1f} d"
+
+
+def sync_account(account) -> None:
+    creds = AccountService.get_credentials(account.id)
+    if not creds:
+        st.error("This account has no MT5 login on record. Re-add it from Accounts → Quick Connect.")
+        return
+    with st.spinner("Syncing trades and balance from MT5..."):
+        new = TradeService.sync_trades(account.id, creds["login"], creds["password"], creds["server"],
+                                       days_back=3650)
+        AccountService.refresh_balance(account.id)
+    st.toast(f"Synced: {new} new trade(s)", icon="✅")
+
+
+def render_kpis(stats, account) -> None:
+    currency = account.currency or ""
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Net P/L", viz.signed_money(stats["total_profit"], currency),
+              help="Closed trades, after commission and swap")
+    c2.metric("Win rate", f"{stats['win_rate']:.1f}%",
+              help=f"{stats['winning_trades']} wins · {stats['losing_trades']} losses · "
+                   f"{stats['breakeven_trades']} breakeven")
+    c3.metric("Profit factor", _pf(stats["profit_factor"]), help="Gross profit ÷ gross loss")
+    c4.metric("Expectancy", viz.signed_money(stats["avg_profit"], currency), help="Average net result per trade")
+    c5.metric("Max drawdown", viz.money(-stats["max_drawdown"], currency),
+              help="Largest peak-to-trough fall of the closed P/L curve")
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Balance", viz.money(account.balance, currency))
+    c2.metric("Equity", viz.money(account.equity, currency))
+    c3.metric("Open positions", stats["open_trades"],
+              help=f"Floating P/L {viz.signed_money(stats['floating_profit'], currency)}")
+    c4.metric("Closed trades", stats["total_trades"], help=f"{stats['total_volume']:.2f} lots traded")
+    c5.metric("Avg hold", _duration(stats["avg_duration_seconds"]))
+
+
+def chart_equity(df: pd.DataFrame) -> go.Figure:
+    fig = go.Figure(go.Scatter(
+        x=df["close_time"], y=df["cum"], mode="lines", name="Cumulative P/L",
+        line=dict(color=viz.SERIES[0], width=2),
+        customdata=df[["symbol", "net"]],
+        hovertemplate="%{x|%Y-%m-%d %H:%M}<br>Cumulative %{y:,.2f}<br>"
+                      "%{customdata[0]} %{customdata[1]:+,.2f}<extra></extra>",
     ))
-    
-    fig.update_layout(
-        title='Monthly Profit/Loss',
-        xaxis_title='Month',
-        yaxis_title='Profit ($)',
-        template='plotly_dark',
-        hovermode='x unified'
-    )
-    
+    return viz.style(fig, height=320, title="Cumulative net P/L")
+
+
+def chart_drawdown(df: pd.DataFrame) -> go.Figure:
+    fig = go.Figure(go.Scatter(
+        x=df["close_time"], y=df["drawdown"], mode="lines", name="Drawdown",
+        line=dict(color=viz.LOSS, width=2), fill="tozeroy", fillcolor="rgba(235,98,99,0.18)",
+        hovertemplate="%{x|%Y-%m-%d %H:%M}<br>Drawdown %{y:,.2f}<extra></extra>",
+    ))
+    return viz.style(fig, height=180, title="Drawdown from peak")
+
+
+def chart_bar(labels, values, title: str, horizontal: bool = False, height: int = 300) -> go.Figure:
+    labels, values = list(labels), list(values)
+    if horizontal:
+        bar = go.Bar(y=labels, x=values, orientation="h", marker_color=viz.pnl_colors(values),
+                     hovertemplate="%{y}: %{x:+,.2f}<extra></extra>")
+    else:
+        bar = go.Bar(x=labels, y=values, marker_color=viz.pnl_colors(values),
+                     hovertemplate="%{x}: %{y:+,.2f}<extra></extra>")
+    fig = go.Figure(bar)
+    viz.style(fig, height=height, title=title)
+    fig.update_layout(hovermode="closest")
+    if horizontal:
+        fig.update_xaxes(showgrid=True, gridcolor=viz.GRID, zeroline=True, zerolinecolor=viz.AXIS)
+        fig.update_yaxes(showgrid=False, autorange="reversed")
     return fig
+
+
+def render_breakdowns(df: pd.DataFrame, stats) -> None:
+    col1, col2 = st.columns(2)
+    with col1:
+        by_symbol = df.groupby("symbol")["net"].sum().sort_values(ascending=False)
+        st.plotly_chart(chart_bar(by_symbol.index, by_symbol.values, "Net P/L by symbol", horizontal=True,
+                                  height=max(220, 40 * len(by_symbol) + 60)), theme=None, width="stretch")
+    with col2:
+        sides = ["Long (BUY)", "Short (SELL)"]
+        values = [stats["long_profit"], stats["short_profit"]]
+        fig = chart_bar(sides, values, "Long vs short")
+        fig.update_traces(text=[f"{stats['long_trades']} trades", f"{stats['short_trades']} trades"],
+                          textposition="outside", textfont=dict(color=viz.INK_2))
+        st.plotly_chart(fig, theme=None, width="stretch")
+
+    col1, col2 = st.columns(2)
+    with col1:
+        by_day = df.groupby(df["close_time"].dt.dayofweek)["net"].sum().reindex(range(7), fill_value=0)
+        st.plotly_chart(chart_bar([WEEKDAYS[d] for d in by_day.index], by_day.values,
+                                  "Net P/L by weekday (close, server time)"), theme=None, width="stretch")
+    with col2:
+        by_hour = df.groupby(df["open_time"].dt.hour)["net"].sum().reindex(range(24), fill_value=0)
+        fig = chart_bar([f"{h:02d}" for h in by_hour.index], by_hour.values,
+                        "Net P/L by entry hour (server time)")
+        st.plotly_chart(fig, theme=None, width="stretch")
+
+    monthly = df.groupby(df["close_time"].dt.strftime("%Y-%m"))["net"].sum()
+    st.plotly_chart(chart_bar(monthly.index, monthly.values, "Monthly net P/L", height=260),
+                    theme=None, width="stretch")
+
+    fig = go.Figure(go.Bar(
+        x=list(range(1, len(df) + 1)), y=df["net"], marker_color=viz.pnl_colors(df["net"]),
+        customdata=df[["symbol", "direction", "close_time"]],
+        hovertemplate="#%{x} %{customdata[0]} %{customdata[1]}<br>%{customdata[2]|%Y-%m-%d %H:%M}"
+                      "<br>%{y:+,.2f}<extra></extra>",
+    ))
+    viz.style(fig, height=260, title="Trade-by-trade net P/L")
+    fig.update_layout(hovermode="closest")
+    fig.update_xaxes(title=dict(text="Trade # (by close time)", font=dict(color=viz.INK_2)))
+    st.plotly_chart(fig, theme=None, width="stretch")
+
+
+def render_details(stats, account) -> None:
+    currency = account.currency or ""
+    rows = [
+        ("Gross profit", viz.money(stats["gross_profit"], currency)),
+        ("Gross loss", viz.money(-stats["gross_loss"], currency)),
+        ("Average win", viz.signed_money(stats["avg_win"], currency)),
+        ("Average loss", viz.signed_money(stats["avg_loss"], currency)),
+        ("Largest win", viz.signed_money(stats["largest_win"], currency)),
+        ("Largest loss", viz.signed_money(stats["largest_loss"], currency)),
+        ("Longest win streak", f"{stats['best_streak']} trades"),
+        ("Longest loss streak", f"{stats['worst_streak']} trades"),
+        ("Commission & fees", viz.signed_money(stats["total_commission"], currency)),
+        ("Swap", viz.signed_money(stats["total_swap"], currency)),
+    ]
+    half = (len(rows) + 1) // 2
+    col1, col2 = st.columns(2)
+    col1.dataframe(pd.DataFrame(rows[:half], columns=["Metric", "Value"]), hide_index=True, width="stretch")
+    col2.dataframe(pd.DataFrame(rows[half:], columns=["Metric", "Value"]), hide_index=True, width="stretch")
+
 
 def main():
     """Performance Analytics Dashboard"""
     st.title("📊 Performance Analytics")
-    
-    # Get all accounts
+
     accounts = AccountService.get_all_accounts()
-    
     if not accounts:
-        st.warning("⚠️ No accounts connected. Please add an account first.")
+        st.warning("⚠️ No accounts connected. Add one from 💼 Accounts → Quick Connect.")
         return
-    
-    # Account selector
-    account_options = {a.account_number: a for a in accounts}
-    selected_account_num = st.selectbox(
-        "Select Account",
-        options=list(account_options.keys()),
-        format_func=lambda x: f"{x} - ${account_options[x].balance:,.2f}"
-    )
-    
-    selected_account = account_options[selected_account_num]
-    
-    # Get all trades
-    trades = TradeService.get_trades(selected_account.id, limit=1000)
-    stats = TradeService.get_trade_stats(selected_account.id, trades)
-    
+
+    account_options = {a.id: a for a in accounts}
+    col_sel, col_sync = st.columns([4, 1], vertical_alignment="bottom")
+    with col_sel:
+        account_id = st.selectbox(
+            "Account",
+            options=list(account_options.keys()),
+            format_func=lambda i: f"{account_options[i].account_number} · "
+                                  f"{account_options[i].company or account_options[i].broker_id}"
+                                  f"{' · ' + account_options[i].mode_label if account_options[i].mode_label else ''}",
+            key="dashboard_account",
+        )
+    with col_sync:
+        if st.button("🔄 Sync from MT5", width="stretch", help="Pull all trades and the latest balance"):
+            sync_account(account_options[account_id])
+
+    account = AccountService.get_account(account_id)
+    trades = TradeService.get_trades(account.id)
+    stats = TradeService.get_trade_stats(account.id, trades)
+
+    if not trades:
+        st.info("No trades in the journal for this account yet. Click **🔄 Sync from MT5** to import them.")
+        return
+
+    render_kpis(stats, account)
     st.divider()
-    
-    # Main metrics
-    st.subheader("Account Summary")
-    
-    col1, col2, col3, col4 = st.columns(4)
-    
-    with col1:
-        st.metric(
-            "Total Trades",
-            stats['total_trades'],
-            help="Total number of closed trades"
-        )
-    
-    with col2:
-        st.metric(
-            "Win Rate",
-            f"{stats['win_rate']:.1f}%",
-            delta=f"{stats['winning_trades']}W {stats['losing_trades']}L",
-            help="Percentage of winning trades"
-        )
-    
-    with col3:
-        st.metric(
-            "Total Profit",
-            f"${stats['total_profit']:.2f}",
-            delta=f"Avg: ${stats['avg_profit']:.2f}",
-            delta_color="normal" if stats['total_profit'] >= 0 else "inverse",
-            help="Total profit from all trades"
-        )
-    
-    with col4:
-        st.metric(
-            "Profit Factor",
-            f"{stats['profit_factor']:.2f}",
-            help="Gross profit / Gross loss"
-        )
-    
+
+    df = trades_frame(trades)
+    if df.empty:
+        st.info("No closed trades yet. Statistics appear once positions close.")
+        return
+
+    st.plotly_chart(chart_equity(df), theme=None, width="stretch")
+    st.plotly_chart(chart_drawdown(df), theme=None, width="stretch")
     st.divider()
-    
-    # Account status
-    st.subheader("Account Status")
-    
-    col1, col2, col3 = st.columns(3)
-    
-    with col1:
-        st.metric(
-            "Balance",
-            f"${selected_account.balance:,.2f}",
-            help="Current account balance"
-        )
-    
-    with col2:
-        st.metric(
-            "Equity",
-            f"${selected_account.equity:,.2f}",
-            delta=f"${selected_account.equity - selected_account.balance:,.2f}",
-            delta_color="normal" if selected_account.equity >= selected_account.balance else "inverse",
-            help="Current account equity"
-        )
-    
-    with col3:
-        margin_pct = (selected_account.margin / selected_account.equity * 100) if selected_account.equity > 0 else 0
-        st.metric(
-            "Margin Used",
-            f"{margin_pct:.1f}%",
-            delta=f"${selected_account.margin_free:,.2f} free",
-            help="Margin utilization"
-        )
-    
+    render_breakdowns(df, stats)
     st.divider()
-    
-    # Charts
-    col1, col2 = st.columns(2)
-    
-    with col1:
-        st.subheader("Win/Loss Ratio")
-        win_loss_fig = create_win_loss_pie(stats)
-        if win_loss_fig:
-            st.plotly_chart(win_loss_fig, width='stretch')
-    
-    with col2:
-        st.subheader("Trades by Symbol")
-        symbol_fig = create_symbol_distribution(trades)
-        if symbol_fig:
-            st.plotly_chart(symbol_fig, width='stretch')
-    
-    st.divider()
-    
-    # Equity curve
-    st.subheader("Equity Curve")
-    equity_df = create_equity_curve(trades)
-    
-    if equity_df is not None and not equity_df.empty:
-        fig = go.Figure()
-        fig.add_trace(go.Scatter(
-            x=equity_df['time'],
-            y=equity_df['equity'],
-            mode='lines',
-            name='Equity',
-            fill='tozeroy',
-            line=dict(color='blue', width=2),
-            fillcolor='rgba(0, 100, 200, 0.2)'
-        ))
-        
-        fig.update_layout(
-            title='Cumulative Profit/Loss',
-            xaxis_title='Date',
-            yaxis_title='Profit ($)',
-            template='plotly_dark',
-            height=400,
-            hovermode='x unified'
-        )
-        
-        st.plotly_chart(fig, width='stretch')
-    else:
-        st.info("No closed trades to display equity curve")
-    
-    st.divider()
-    
-    # Profit/Loss Chart
-    st.subheader("Trade-by-Trade P&L")
-    pl_fig = create_profit_loss_chart(trades)
-    if pl_fig:
-        st.plotly_chart(pl_fig, width='stretch')
-    else:
-        st.info("No trades to display")
-    
-    st.divider()
-    
-    # Monthly Performance
-    st.subheader("Monthly Performance")
-    monthly_fig = create_monthly_performance(trades)
-    if monthly_fig:
-        st.plotly_chart(monthly_fig, width='stretch')
-    else:
-        st.info("No monthly data available")
-    
-    st.divider()
-    
-    # Detailed metrics
-    st.subheader("Detailed Metrics")
-    
-    col1, col2, col3, col4 = st.columns(4)
-    
-    with col1:
-        st.metric(
-            "Gross Profit",
-            f"${stats['gross_profit']:.2f}",
-            help="Sum of all winning trades"
-        )
-    
-    with col2:
-        st.metric(
-            "Gross Loss",
-            f"${stats['gross_loss']:.2f}",
-            help="Sum of all losing trades"
-        )
-    
-    with col3:
-        st.metric(
-            "Largest Win",
-            f"${stats['largest_win']:.2f}",
-            help="Best single trade"
-        )
-    
-    with col4:
-        st.metric(
-            "Largest Loss",
-            f"${stats['largest_loss']:.2f}",
-            help="Worst single trade"
-        )
+    st.subheader("Detailed metrics")
+    render_details(stats, account)
+
 
 if __name__ == "__main__":
     main()

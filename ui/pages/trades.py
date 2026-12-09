@@ -1,278 +1,227 @@
 """
-Trade History page - Displays and filters trade history with various criteria
+Trade History page - one row per position, net P/L, filters and export
 """
-import streamlit as st
 from datetime import datetime, timedelta
+
 import pandas as pd
+import streamlit as st
+
 from services.account_service import AccountService
 from services.trade_service import TradeService
-from utils.validators import validate_symbol
+from ui.components import viz
 
-def render_trade_filters():
-    """Render filter controls for trades"""
-    col1, col2, col3 = st.columns(3)
-    
+PERIODS = ["All time", "Today", "Last 7 days", "Last 30 days", "Last 90 days", "Year to date", "Custom"]
+
+
+def _period_range(period: str, trades):
+    now = datetime.now()
+    if period == "Today":
+        return now.date(), now.date()
+    if period == "Last 7 days":
+        return (now - timedelta(days=7)).date(), now.date()
+    if period == "Last 30 days":
+        return (now - timedelta(days=30)).date(), now.date()
+    if period == "Last 90 days":
+        return (now - timedelta(days=90)).date(), now.date()
+    if period == "Year to date":
+        return datetime(now.year, 1, 1).date(), now.date()
+    return None, None
+
+
+def render_trade_filters(all_trades):
+    """Filter controls; returns the arguments for TradeService.filter_trades"""
+    symbols = sorted({t.symbol for t in all_trades})
+
+    col1, col2, col3, col4 = st.columns([2, 2, 1, 1])
     with col1:
-        symbol = st.text_input(
-            "Symbol",
-            placeholder="e.g., EURUSD",
-            help="Leave empty to see all symbols"
-        ).upper()
-    
+        period = st.selectbox("Period", PERIODS, index=0, help="Matches close time (open time for open trades)")
     with col2:
-        min_date = st.date_input(
-            "From Date",
-            value=datetime.now() - timedelta(days=90)
-        )
-    
+        chosen_symbols = st.multiselect("Symbols", symbols, placeholder="All symbols")
     with col3:
-        max_date = st.date_input(
-            "To Date",
-            value=datetime.now()
-        )
-    
-    col4, col5, col6 = st.columns(3)
-    
+        direction = st.selectbox("Side", ["All", "BUY", "SELL"])
     with col4:
-        min_profit = st.number_input(
-            "Min Profit ($)",
-            value=None,
-            step=10.0,
-            help="Minimum profit (leave empty for no limit)"
-        )
-    
-    with col5:
-        max_profit = st.number_input(
-            "Max Profit ($)",
-            value=None,
-            step=10.0,
-            help="Maximum profit (leave empty for no limit)"
-        )
-    
-    with col6:
-        status_filter = st.selectbox(
-            "Status",
-            options=["All", "Open", "Closed"],
-            help="Filter by trade status"
-        )
-    
+        status = st.selectbox("Status", ["All", "Closed", "Open"])
+
+    date_from, date_to = _period_range(period, all_trades)
+    if period == "Custom":
+        times = [t.close_time or t.open_time for t in all_trades if (t.close_time or t.open_time)]
+        first = min(times).date() if times else datetime.now().date()
+        c1, c2 = st.columns(2)
+        date_from = c1.date_input("From", value=first)
+        date_to = c2.date_input("To", value=datetime.now().date())
+
+    with st.expander("More filters"):
+        c1, c2, c3 = st.columns(3)
+        result = c1.selectbox("Result", ["All", "Winners", "Losers"])
+        min_profit = c2.number_input("Min net P/L", value=None, step=10.0)
+        max_profit = c3.number_input("Max net P/L", value=None, step=10.0)
+    if result == "Winners" and min_profit is None:
+        min_profit = 0.01
+    if result == "Losers" and max_profit is None:
+        max_profit = -0.01
+
     return {
-        "symbol": symbol if symbol else None,
-        "date_from": pd.Timestamp(min_date),
-        "date_to": pd.Timestamp(max_date),
+        "symbols": chosen_symbols,
+        "date_from": date_from,
+        "date_to": date_to,
         "min_profit": min_profit,
         "max_profit": max_profit,
-        "status": status_filter.lower() if status_filter != "All" else None,
+        "status": status.lower() if status != "All" else None,
+        "direction": direction if direction != "All" else None,
     }
 
-def format_trade_dataframe(trades):
-    """Convert Trade objects to formatted DataFrame"""
-    if not trades:
-        return pd.DataFrame()
-    
-    data = []
-    for trade in trades:
-        # Format open time - should be datetime object now
-        if trade.open_time:
-            if isinstance(trade.open_time, str):
-                open_time = pd.Timestamp(trade.open_time).strftime("%Y-%m-%d %H:%M")
-            else:
-                open_time = trade.open_time.strftime("%Y-%m-%d %H:%M")
-        else:
-            open_time = "-"
-        
-        # Format close time
-        close_time_str = "Open"
-        if trade.close_time:
-            if isinstance(trade.close_time, str):
-                close_time_str = pd.Timestamp(trade.close_time).strftime("%Y-%m-%d %H:%M")
-            else:
-                close_time_str = trade.close_time.strftime("%Y-%m-%d %H:%M")
-        
-        data.append({
-            "Symbol": trade.symbol,
-            "Direction": trade.direction,
-            "Open Time": open_time,
-            "Close Time": close_time_str,
-            "Open Price": f"{trade.open_price:.5f}",
-            "Close Price": f"{trade.close_price:.5f}" if trade.close_price else "-",
-            "Volume": f"{trade.volume:.2f}",
-            "Profit": f"${trade.profit:.2f}",
-            "Commission": f"${trade.commission:.2f}",
-        })
-    
-    return pd.DataFrame(data)
 
-def render_trade_statistics(trades):
-    """Display trade statistics"""
-    if not trades:
-        st.info("No trades to analyze")
-        return
-    
+def format_trade_dataframe(trades) -> pd.DataFrame:
+    """Trades as a numeric DataFrame (sorts correctly; formatting via column_config)"""
+    rows = []
+    for t in trades:
+        duration = t.duration
+        rows.append({
+            "Ticket": t.ticket,
+            "Symbol": t.symbol,
+            "Side": t.direction,
+            "Status": t.status.capitalize(),
+            "Opened": t.open_time,
+            "Closed": t.close_time,
+            "Duration (min)": round(duration.total_seconds() / 60, 1) if duration else None,
+            "Volume": t.volume,
+            "Open price": round(t.open_price, 5) if t.open_price is not None else None,
+            "Close price": round(t.close_price, 5) if t.close_price is not None else None,
+            "Profit": round(t.profit, 2),
+            "Commission": round(t.commission, 2),
+            "Swap": round(t.swap, 2),
+            "Net P/L": round(t.net_profit, 2),
+            "Comment": t.comment,
+        })
+    return pd.DataFrame(rows)
+
+
+TRADE_COLUMNS = {
+    "Ticket": st.column_config.NumberColumn(format="%d"),
+    "Opened": st.column_config.DatetimeColumn(format="YYYY-MM-DD HH:mm:ss"),
+    "Closed": st.column_config.DatetimeColumn(format="YYYY-MM-DD HH:mm:ss"),
+    "Volume": st.column_config.NumberColumn(format="%.2f"),
+    "Profit": st.column_config.NumberColumn(format="%.2f"),
+    "Commission": st.column_config.NumberColumn(format="%.2f"),
+    "Swap": st.column_config.NumberColumn(format="%.2f"),
+    "Net P/L": st.column_config.NumberColumn(format="%+.2f", help="Profit + commission + swap"),
+}
+
+
+def render_trade_statistics(trades, currency: str = ""):
+    """Statistics for the filtered trades (closed trades only)"""
     stats = TradeService.get_trade_stats(None, trades)
-    
-    col1, col2, col3, col4 = st.columns(4)
-    
-    with col1:
-        st.metric(
-            "Total Trades",
-            stats['total_trades'],
-            help="Total number of trades"
-        )
-    
-    with col2:
-        st.metric(
-            "Win Rate",
-            f"{stats['win_rate']:.1f}%",
-            delta=f"{stats['winning_trades']} wins",
-            help="Percentage of winning trades"
-        )
-    
-    with col3:
-        st.metric(
-            "Total Profit",
-            f"${stats['total_profit']:.2f}",
-            delta=f"Avg: ${stats['avg_profit']:.2f}",
-            delta_color="normal" if stats['total_profit'] >= 0 else "inverse",
-            help="Total profit/loss from all trades"
-        )
-    
-    with col4:
-        st.metric(
-            "Profit Factor",
-            f"{stats['profit_factor']:.2f}",
-            help="Gross profit / Gross loss (>1.5 is good)"
-        )
-    
-    st.divider()
-    
-    col5, col6, col7, col8 = st.columns(4)
-    
-    with col5:
-        st.metric(
-            "Gross Profit",
-            f"${stats['gross_profit']:.2f}",
-            help="Sum of all winning trades"
-        )
-    
-    with col6:
-        st.metric(
-            "Gross Loss",
-            f"${stats['gross_loss']:.2f}",
-            help="Sum of all losing trades"
-        )
-    
-    with col7:
-        st.metric(
-            "Largest Win",
-            f"${stats['largest_win']:.2f}",
-            help="Best single trade"
-        )
-    
-    with col8:
-        st.metric(
-            "Largest Loss",
-            f"${stats['largest_loss']:.2f}",
-            help="Worst single trade"
-        )
+    if stats["total_trades"] == 0:
+        st.info("No closed trades in this selection.")
+        return
+
+    pf = "∞" if stats["profit_factor"] == float("inf") else f"{stats['profit_factor']:.2f}"
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Closed trades", stats["total_trades"])
+    c2.metric("Win rate", f"{stats['win_rate']:.1f}%",
+              help=f"{stats['winning_trades']} wins · {stats['losing_trades']} losses")
+    c3.metric("Net P/L", viz.signed_money(stats["total_profit"], currency))
+    c4.metric("Profit factor", pf)
+    c5.metric("Expectancy", viz.signed_money(stats["avg_profit"], currency))
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Average win", viz.signed_money(stats["avg_win"], currency))
+    c2.metric("Average loss", viz.signed_money(stats["avg_loss"], currency))
+    c3.metric("Largest win", viz.signed_money(stats["largest_win"], currency))
+    c4.metric("Largest loss", viz.signed_money(stats["largest_loss"], currency))
+    c5.metric("Max drawdown", viz.money(-stats["max_drawdown"], currency))
+
 
 def render_symbol_breakdown(trades):
-    """Show trading statistics by symbol"""
-    if not trades:
-        return
-    
-    st.subheader("Performance by Symbol")
-    
-    # Group trades by symbol
-    symbols = {}
-    for trade in trades:
-        if trade.symbol not in symbols:
-            symbols[trade.symbol] = []
-        symbols[trade.symbol].append(trade)
-    
-    # Calculate stats per symbol
-    symbol_stats = []
-    for symbol, symbol_trades in symbols.items():
-        stats = TradeService.get_trade_stats(None, symbol_trades)
-        symbol_stats.append({
+    """Per-symbol statistics table"""
+    symbols = sorted({t.symbol for t in trades})
+    rows = []
+    for symbol in symbols:
+        s = TradeService.get_trade_stats(None, [t for t in trades if t.symbol == symbol])
+        if s["total_trades"] == 0:
+            continue
+        rows.append({
             "Symbol": symbol,
-            "Trades": stats['total_trades'],
-            "Win %": f"{stats['win_rate']:.1f}%",
-            "Profit": f"${stats['total_profit']:.2f}",
-            "Avg": f"${stats['avg_profit']:.2f}",
-            "PF": f"{stats['profit_factor']:.2f}",
+            "Trades": s["total_trades"],
+            "Win %": s["win_rate"],
+            "Net P/L": s["total_profit"],
+            "Expectancy": s["avg_profit"],
+            "Profit factor": None if s["profit_factor"] == float("inf") else s["profit_factor"],
+            "Lots": s["total_volume"],
         })
-    
-    df_symbols = pd.DataFrame(symbol_stats)
-    st.dataframe(df_symbols, width='stretch', hide_index=True)
+    if not rows:
+        return
+    st.subheader("Performance by symbol")
+    df = pd.DataFrame(rows).sort_values("Net P/L", ascending=False)
+    st.dataframe(
+        df, hide_index=True, width="stretch",
+        column_config={
+            "Win %": st.column_config.ProgressColumn(format="%.1f%%", min_value=0, max_value=100),
+            "Net P/L": st.column_config.NumberColumn(format="%+.2f"),
+            "Expectancy": st.column_config.NumberColumn(format="%+.2f"),
+            "Profit factor": st.column_config.NumberColumn(format="%.2f", help="Empty = no losing trades (∞)"),
+            "Lots": st.column_config.NumberColumn(format="%.2f"),
+        },
+    )
+
 
 def main():
     """Trade History page"""
     st.title("📊 Trade History & Analysis")
-    
-    # Get all accounts
+
     accounts = AccountService.get_all_accounts()
-    
     if not accounts:
-        st.warning("⚠️ No accounts connected. Please add an account first.")
-        st.button("➕ Add Account", key="add_account_redirect")
+        st.warning("⚠️ No accounts connected. Add one from 💼 Accounts → Quick Connect.")
         return
-    
-    # Account selector
-    account_options = {a.account_number: a for a in accounts}
-    selected_account_num = st.selectbox(
-        "Select Account",
+
+    account_options = {a.id: a for a in accounts}
+    account_id = st.selectbox(
+        "Account",
         options=list(account_options.keys()),
-        format_func=lambda x: f"{x} - ${account_options[x].balance:,.2f}"
+        format_func=lambda i: f"{account_options[i].account_number} · "
+                              f"{account_options[i].company or account_options[i].broker_id}",
+        key="trades_account",
     )
-    
-    selected_account = account_options[selected_account_num]
-    
-    st.divider()
-    
-    # Render filters
-    filters = render_trade_filters()
-    
-    # Apply filters
+    account = account_options[account_id]
+
+    all_trades = TradeService.get_trades(account.id)
+    if not all_trades:
+        st.info("No trades yet. Sync them from the **📊 Dashboard** or **💼 Accounts → Sync Trades**.")
+        return
+
+    filters = render_trade_filters(all_trades)
     trades = TradeService.filter_trades(
-        account_id=selected_account.id,
-        symbol=filters['symbol'],
-        date_from=filters['date_from'],
-        date_to=filters['date_to'],
-        min_profit=filters['min_profit'],
-        max_profit=filters['max_profit'],
-        status=filters['status']
+        account_id=account.id,
+        date_from=filters["date_from"],
+        date_to=filters["date_to"],
+        min_profit=filters["min_profit"],
+        max_profit=filters["max_profit"],
+        status=filters["status"],
+        direction=filters["direction"],
     )
-    
+    if filters["symbols"]:
+        trades = [t for t in trades if t.symbol in filters["symbols"]]
+
+    st.caption(f"{len(trades)} of {len(all_trades)} positions · times are MT5 server time")
     st.divider()
-    
-    # Statistics
-    render_trade_statistics(trades)
-    
+
+    render_trade_statistics(trades, account.currency or "")
     st.divider()
-    
-    # Symbol breakdown
     render_symbol_breakdown(trades)
-    
-    st.divider()
-    
-    # Trade table
-    st.subheader("Trade Details")
-    
+
+    st.subheader("Trade details")
     if trades:
         df = format_trade_dataframe(trades)
-        st.dataframe(df, width='stretch', hide_index=True)
-        
-        # Export option
-        csv = df.to_csv(index=False)
+        st.dataframe(df, hide_index=True, width="stretch", column_config=TRADE_COLUMNS)
         st.download_button(
             label="📥 Download as CSV",
-            data=csv,
-            file_name=f"trades_{selected_account_num}_{datetime.now().strftime('%Y%m%d')}.csv",
-            mime="text/csv"
+            data=df.to_csv(index=False),
+            file_name=f"trades_{account.account_number}_{datetime.now().strftime('%Y%m%d')}.csv",
+            mime="text/csv",
         )
     else:
         st.info("No trades match the selected filters.")
+
 
 if __name__ == "__main__":
     main()

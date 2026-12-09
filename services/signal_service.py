@@ -11,6 +11,9 @@ from utils.logging import setup_logging
 
 logger = setup_logging(__name__)
 
+# How much each indicator family counts in the combined vote
+DEFAULT_GROUP_WEIGHTS = {"Trend": 1.0, "Momentum": 1.0, "Volatility": 0.75, "Volume": 0.5}
+
 class SignalService:
     """Service for generating trading signals"""
     
@@ -182,47 +185,146 @@ class SignalService:
             """, (signal_id,))
             return cursor.rowcount > 0
     
+    # =====================================================================
+    # Multi-indicator engine
+    # =====================================================================
     @staticmethod
-    def analyze_symbol(symbol: str, timeframe: str = "H1", 
-                      login: Optional[int] = None, password: Optional[str] = None,
-                      server: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    def score_votes(votes: List[Dict[str, Any]], adx: Optional[float] = None,
+                    group_weights: Optional[Dict[str, float]] = None,
+                    adaptive: bool = True, threshold: float = 0.2) -> Dict[str, Any]:
         """
-        Complete analysis of a symbol: fetch data, calculate indicators, generate signal
-        
-        Args:
-            symbol: Trading symbol
-            timeframe: Timeframe for analysis
-            login: Optional MT5 login
-            password: Optional MT5 password
-            server: Optional MT5 server
-        
-        Returns:
-            Complete analysis dictionary
+        Combine indicator votes into one signal.
+
+        Each vote (+1/0/-1) is weighted by its group. In adaptive mode the
+        market regime shifts the weights: in a strong trend (ADX >= 25)
+        trend-followers count more and oscillators less (they stay
+        "overbought" in trends); in a range (ADX < 20) the reverse.
         """
-        # Fetch OHLC data
-        df = IndicatorService.get_ohlc_data(symbol, timeframe, count=100, 
-                                            login=login, password=password, server=server)
-        
-        if df is None or df.empty:
-            logger.error(f"Failed to get data for {symbol}")
-            return None
-        
-        # Calculate indicators
-        indicators = IndicatorService.calculate_all_indicators(df)
-        
-        # Generate signal
-        signal = SignalService.generate_combined_signal(indicators)
-        
-        # Combine analysis
-        analysis = {
-            'symbol': symbol,
-            'timeframe': timeframe,
-            'timestamp': indicators['timestamp'].isoformat(),
-            'price': indicators['current_price'],
-            'signal': signal['signal'],
-            'confidence': signal['confidence'],
-            'indicators': indicators,
-            'components': signal['components'],
+        weights = dict(DEFAULT_GROUP_WEIGHTS)
+        weights.update(group_weights or {})
+
+        regime = "unknown"
+        if adx is not None:
+            regime = "trending" if adx >= 25 else "ranging" if adx < 20 else "transition"
+        if adaptive and regime == "trending":
+            weights["Trend"] *= 1.5
+            weights["Momentum"] *= 0.5
+        elif adaptive and regime == "ranging":
+            weights["Trend"] *= 0.5
+            weights["Momentum"] *= 1.5
+
+        total_w = sum(weights.get(v["group"], 1.0) for v in votes)
+        score = sum(weights.get(v["group"], 1.0) * v["vote"] for v in votes) / total_w if total_w else 0.0
+
+        if score >= threshold:
+            signal = "BUY"
+        elif score <= -threshold:
+            signal = "SELL"
+        else:
+            signal = "HOLD"
+
+        bulls = sum(1 for v in votes if v["vote"] > 0)
+        bears = sum(1 for v in votes if v["vote"] < 0)
+        return {
+            "signal": signal,
+            "score": round(score, 3),
+            # Score of +/-0.6 or beyond already means broad agreement
+            "confidence": round(min(abs(score) / 0.6, 1.0), 3),
+            "bulls": bulls,
+            "bears": bears,
+            "neutral": len(votes) - bulls - bears,
+            "regime": regime,
+            "weights": weights,
         }
-        
-        return analysis
+
+    @staticmethod
+    def trade_plan(signal: str, price: float, atr: Optional[float],
+                   atr_mult: float = 1.5, reward_ratio: float = 2.0) -> Optional[Dict[str, float]]:
+        """ATR-based stop and target for a BUY/SELL signal"""
+        if signal not in ("BUY", "SELL") or not atr or not price:
+            return None
+        risk = atr * atr_mult
+        direction = 1 if signal == "BUY" else -1
+        return {
+            "entry": price,
+            "stop_loss": price - direction * risk,
+            "take_profit": price + direction * risk * reward_ratio,
+            "risk_distance": risk,
+            "atr": atr,
+        }
+
+    @staticmethod
+    def analyze_frame(df, keys: Optional[List[str]] = None, adaptive: bool = True,
+                      group_weights: Optional[Dict[str, float]] = None, threshold: float = 0.2,
+                      atr_mult: float = 1.5, reward_ratio: float = 2.0) -> Dict[str, Any]:
+        """Full signal for an OHLC DataFrame"""
+        votes = IndicatorService.evaluate(df, keys)
+        adx = IndicatorService.compute(df, "adx")["ADX"].dropna()
+        atr = IndicatorService.compute(df, "atr")["ATR"].dropna()
+        adx_value = float(adx.iloc[-1]) if len(adx) else None
+        atr_value = float(atr.iloc[-1]) if len(atr) else None
+        price = float(df["close"].iloc[-1])
+
+        result = SignalService.score_votes(votes, adx_value, group_weights, adaptive, threshold)
+        result.update({
+            "price": price,
+            "time": df["time"].iloc[-1],
+            "adx": adx_value,
+            "atr": atr_value,
+            "votes": votes,
+            "plan": SignalService.trade_plan(result["signal"], price, atr_value, atr_mult, reward_ratio),
+        })
+        return result
+
+    @staticmethod
+    def analyze_symbol(symbol: str, timeframe: str = "H1",
+                      login: Optional[int] = None, password: Optional[str] = None,
+                      server: Optional[str] = None, bars: int = 300, **options) -> Optional[Dict[str, Any]]:
+        """
+        Fetch data and produce the multi-indicator signal for one symbol/timeframe.
+
+        Keeps the older keys (price, signal, confidence, indicators, components)
+        for existing callers.
+        """
+        df = IndicatorService.get_ohlc_data(symbol, timeframe, count=bars,
+                                            login=login, password=password, server=server)
+        if df is None or len(df) < 60:
+            logger.error(f"Not enough data for {symbol} {timeframe}")
+            return None
+
+        result = SignalService.analyze_frame(df, **options)
+        indicators = IndicatorService.calculate_all_indicators(df)
+        result.update({
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "timestamp": result["time"].isoformat(),
+            "indicators": indicators,
+            "components": {v["key"]: ("BUY" if v["vote"] > 0 else "SELL" if v["vote"] < 0 else "HOLD")
+                           for v in result["votes"]},
+        })
+        return result
+
+    @staticmethod
+    def analyze_many(symbols: List[str], timeframes: List[str], login: Optional[int] = None,
+                     password: Optional[str] = None, server: Optional[str] = None,
+                     bars: int = 300, **options) -> List[Dict[str, Any]]:
+        """Signals for several symbols x timeframes over a single MT5 connection"""
+        from core.mt5_client import mt5_client
+
+        if login is not None and not mt5_client.initialize(login, password, server):
+            return []
+        results = []
+        try:
+            for symbol in symbols:
+                for timeframe in timeframes:
+                    df = IndicatorService.get_ohlc_data(symbol, timeframe, count=bars)
+                    if df is None or len(df) < 60:
+                        results.append({"symbol": symbol, "timeframe": timeframe, "error": "no data"})
+                        continue
+                    r = SignalService.analyze_frame(df, **options)
+                    r.update({"symbol": symbol, "timeframe": timeframe})
+                    results.append(r)
+        finally:
+            if login is not None:
+                mt5_client.shutdown()
+        return results

@@ -2,6 +2,7 @@
 MT5 Client - Singleton wrapper around MetaTrader5 connection
 """
 import MetaTrader5 as mt5
+from datetime import datetime
 from typing import Optional, List, Dict, Any
 from utils.logging import setup_logging
 
@@ -197,7 +198,46 @@ class MT5Client:
             logger.error(f"Error getting trade history: {e}")
             return []
     
-    def place_order(self, symbol: str, order_type: str, volume: float, price: float, 
+    # ---- Full-record accessors (all MT5 fields, as dicts) ----
+    @staticmethod
+    def _records(items) -> List[Dict[str, Any]]:
+        return [item._asdict() for item in items] if items else []
+
+    def get_deals(self, date_from: datetime, date_to: datetime) -> List[Dict[str, Any]]:
+        """All history deals in a date range (trades, deposits, ...), every field"""
+        try:
+            return self._records(mt5.history_deals_get(date_from, date_to))
+        except Exception as e:
+            logger.error(f"Error getting deals: {e}")
+            return []
+
+    def get_deals_by_position(self, position_id: int) -> List[Dict[str, Any]]:
+        """Every deal belonging to one position, regardless of date"""
+        try:
+            return self._records(mt5.history_deals_get(position=position_id))
+        except Exception as e:
+            logger.error(f"Error getting deals for position {position_id}: {e}")
+            return []
+
+    def get_open_positions(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Open positions, every field"""
+        try:
+            items = mt5.positions_get(symbol=symbol) if symbol else mt5.positions_get()
+            return self._records(items)
+        except Exception as e:
+            logger.error(f"Error getting positions: {e}")
+            return []
+
+    def get_pending_orders(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Pending (not yet triggered) orders, every field"""
+        try:
+            items = mt5.orders_get(symbol=symbol) if symbol else mt5.orders_get()
+            return self._records(items)
+        except Exception as e:
+            logger.error(f"Error getting pending orders: {e}")
+            return []
+
+    def place_order(self, symbol: str, order_type: str, volume: float, price: float,
                    sl: Optional[float] = None, tp: Optional[float] = None, 
                    comment: str = "") -> Optional[Dict[str, Any]]:
         """Place a market or limit order"""

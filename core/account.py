@@ -2,8 +2,8 @@
 Account and Trade models with database operations
 """
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Optional, List, Dict, Any
+from datetime import datetime, timedelta
+from typing import Optional, List, Dict, Any, Iterable, Set
 import sqlite3
 import pandas as pd
 from database.db import db_manager
@@ -167,7 +167,42 @@ class Trade:
     comment: str = ""
     status: str = "open"
     created_at: Optional[datetime] = None
-    
+
+    @property
+    def net_profit(self) -> float:
+        """Profit after commission, fees and swap (what actually hit the balance)"""
+        return (self.profit or 0.0) + (self.commission or 0.0) + (self.swap or 0.0)
+
+    @property
+    def is_closed(self) -> bool:
+        return self.status == "closed"
+
+    @property
+    def duration(self) -> Optional[timedelta]:
+        if self.open_time and self.close_time:
+            return self.close_time - self.open_time
+        return None
+
+    @classmethod
+    def from_row(cls, row) -> "Trade":
+        return cls(
+            id=row['id'],
+            account_id=row['account_id'],
+            ticket=row['ticket'],
+            symbol=row['symbol'],
+            direction=row['direction'],
+            open_time=_to_datetime(row['open_time']),
+            close_time=_to_datetime(row['close_time']),
+            open_price=row['open_price'],
+            close_price=row['close_price'],
+            volume=row['volume'],
+            profit=row['profit'] or 0.0,
+            commission=row['commission'] or 0.0,
+            swap=row['swap'] or 0.0,
+            comment=row['comment'] or "",
+            status=row['status'],
+        )
+
     def save(self) -> Optional[int]:
         """Save trade to database"""
         with db_manager.get_connection() as conn:
@@ -245,98 +280,101 @@ class AccountRepository:
             return Account.from_row(row) if row else None
 
 class TradeRepository:
-    """Repository for trade database operations"""
-    
+    """Repository for trade database operations.
+
+    One row per MT5 position: open details from its entry deal, close details
+    from its exit deal(s). Open positions are kept up to date until they close.
+    """
+
     @staticmethod
-    def get_by_account(account_id: int, limit: int = 100) -> List[Trade]:
-        """Get trades for an account"""
+    def get_by_account(account_id: int, limit: Optional[int] = None,
+                       status: Optional[str] = None) -> List[Trade]:
+        """Get trades for an account, newest first (all of them unless limit is set)"""
+        query = "SELECT * FROM trades WHERE account_id=?"
+        params: list = [account_id]
+        if status:
+            query += " AND status=?"
+            params.append(status)
+        query += " ORDER BY COALESCE(close_time, open_time) DESC"
+        if limit:
+            query += " LIMIT ?"
+            params.append(limit)
         with db_manager.get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("""
-                SELECT * FROM trades 
-                WHERE account_id=? 
-                ORDER BY open_time DESC 
-                LIMIT ?
-            """, (account_id, limit))
-            rows = cursor.fetchall()
-            
-            return [
-                Trade(
-                    id=row['id'],
-                    account_id=row['account_id'],
-                    ticket=row['ticket'],
-                    symbol=row['symbol'],
-                    direction=row['direction'],
-                    open_time=_to_datetime(row['open_time']),
-                    close_time=_to_datetime(row['close_time']),
-                    open_price=row['open_price'],
-                    close_price=row['close_price'],
-                    volume=row['volume'],
-                    profit=row['profit'],
-                    commission=row['commission'],
-                    swap=row['swap'],
-                    comment=row['comment'],
-                    status=row['status'],
-                )
-                for row in rows
-            ]
-    
+            cursor.execute(query, params)
+            return [Trade.from_row(row) for row in cursor.fetchall()]
+
     @staticmethod
     def get_by_symbol(account_id: int, symbol: str) -> List[Trade]:
         """Get trades for a specific symbol"""
         with db_manager.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                SELECT * FROM trades 
+                SELECT * FROM trades
                 WHERE account_id=? AND symbol=?
-                ORDER BY open_time DESC
+                ORDER BY COALESCE(close_time, open_time) DESC
             """, (account_id, symbol))
-            rows = cursor.fetchall()
-            
-            return [
-                Trade(
-                    id=row['id'],
-                    account_id=row['account_id'],
-                    ticket=row['ticket'],
-                    symbol=row['symbol'],
-                    direction=row['direction'],
-                    open_time=_to_datetime(row['open_time']),
-                    close_time=_to_datetime(row['close_time']),
-                    open_price=row['open_price'],
-                    close_price=row['close_price'],
-                    volume=row['volume'],
-                    profit=row['profit'],
-                    commission=row['commission'],
-                    swap=row['swap'],
-                    comment=row['comment'],
-                    status=row['status'],
-                )
-                for row in rows
-            ]
-    
+            return [Trade.from_row(row) for row in cursor.fetchall()]
+
     @staticmethod
-    def bulk_insert(trades: List[Trade]) -> int:
-        """Insert multiple trades efficiently"""
+    def get_tickets(account_id: int, status: Optional[str] = None) -> Set[int]:
+        """Position tickets already stored for an account"""
+        query = "SELECT ticket FROM trades WHERE account_id=? AND ticket IS NOT NULL"
+        params: list = [account_id]
+        if status:
+            query += " AND status=?"
+            params.append(status)
         with db_manager.get_connection() as conn:
             cursor = conn.cursor()
-            count = 0
-            
+            cursor.execute(query, params)
+            return {row['ticket'] for row in cursor.fetchall()}
+
+    @staticmethod
+    def upsert(trades: Iterable[Trade]) -> int:
+        """Insert new positions and refresh existing ones (e.g. open -> closed).
+
+        Returns the number of rows written.
+        """
+        count = 0
+        with db_manager.get_connection() as conn:
+            cursor = conn.cursor()
             for trade in trades:
-                try:
-                    cursor.execute("""
-                        INSERT INTO trades 
-                        (account_id, ticket, symbol, direction, open_time, open_price, volume, 
-                         profit, commission, swap, comment, status)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(ticket) DO NOTHING
-                    """, (
-                        trade.account_id, trade.ticket, trade.symbol, trade.direction,
-                        trade.open_time, trade.open_price, trade.volume, trade.profit,
-                        trade.commission, trade.swap, trade.comment, trade.status
-                    ))
-                    count += cursor.rowcount
-                except Exception as e:
-                    logger.error(f"Error inserting trade {trade.ticket}: {e}")
-            
-            logger.info(f"Bulk inserted {count} trades")
-            return count
+                cursor.execute("""
+                    INSERT INTO trades
+                    (account_id, ticket, symbol, direction, open_time, close_time, open_price,
+                     close_price, volume, profit, commission, swap, comment, status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(ticket) DO UPDATE SET
+                        account_id=excluded.account_id, symbol=excluded.symbol,
+                        direction=excluded.direction, open_time=excluded.open_time,
+                        close_time=excluded.close_time, open_price=excluded.open_price,
+                        close_price=excluded.close_price, volume=excluded.volume,
+                        profit=excluded.profit, commission=excluded.commission,
+                        swap=excluded.swap, comment=excluded.comment, status=excluded.status
+                """, (
+                    trade.account_id, trade.ticket, trade.symbol, trade.direction,
+                    trade.open_time, trade.close_time, trade.open_price, trade.close_price,
+                    trade.volume, trade.profit, trade.commission, trade.swap,
+                    trade.comment, trade.status,
+                ))
+                count += cursor.rowcount
+        return count
+
+    @staticmethod
+    def delete_tickets(account_id: int, tickets: Iterable[int]) -> int:
+        """Remove positions that no longer exist in MT5 (e.g. cancelled)"""
+        tickets = list(tickets)
+        if not tickets:
+            return 0
+        with db_manager.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.executemany(
+                "DELETE FROM trades WHERE account_id=? AND ticket=?",
+                [(account_id, t) for t in tickets],
+            )
+            return cursor.rowcount
+
+    @staticmethod
+    def bulk_insert(trades: List[Trade]) -> int:
+        """Backwards-compatible alias for upsert"""
+        return TradeRepository.upsert(trades)
