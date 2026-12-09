@@ -158,3 +158,6 @@ site/
 node_modules/
 package-lock.json
 yarn.lock
+
+# Local encryption key for saved MT5 passwords (generated per install)
+.credentials_key
