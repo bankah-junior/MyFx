@@ -5,10 +5,21 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional, List, Dict, Any
 import sqlite3
+import pandas as pd
 from database.db import db_manager
 from utils.logging import setup_logging
 
 logger = setup_logging(__name__)
+
+def _to_datetime(value: Any) -> Optional[datetime]:
+    """Convert value to datetime object. Handles strings, None, and datetime objects."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        return pd.Timestamp(value).to_pydatetime()
+    return value
 
 @dataclass
 class Account:
@@ -235,8 +246,8 @@ class TradeRepository:
                     ticket=row['ticket'],
                     symbol=row['symbol'],
                     direction=row['direction'],
-                    open_time=row['open_time'],
-                    close_time=row['close_time'],
+                    open_time=_to_datetime(row['open_time']),
+                    close_time=_to_datetime(row['close_time']),
                     open_price=row['open_price'],
                     close_price=row['close_price'],
                     volume=row['volume'],
@@ -268,8 +279,8 @@ class TradeRepository:
                     ticket=row['ticket'],
                     symbol=row['symbol'],
                     direction=row['direction'],
-                    open_time=row['open_time'],
-                    close_time=row['close_time'],
+                    open_time=_to_datetime(row['open_time']),
+                    close_time=_to_datetime(row['close_time']),
                     open_price=row['open_price'],
                     close_price=row['close_price'],
                     volume=row['volume'],

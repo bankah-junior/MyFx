@@ -72,13 +72,16 @@ def format_trade_dataframe(trades):
     
     data = []
     for trade in trades:
-        # Convert string dates to datetime for formatting
-        open_time_str = trade.open_time
-        if isinstance(open_time_str, str):
-            open_time = pd.Timestamp(open_time_str).strftime("%Y-%m-%d %H:%M")
+        # Format open time - should be datetime object now
+        if trade.open_time:
+            if isinstance(trade.open_time, str):
+                open_time = pd.Timestamp(trade.open_time).strftime("%Y-%m-%d %H:%M")
+            else:
+                open_time = trade.open_time.strftime("%Y-%m-%d %H:%M")
         else:
-            open_time = open_time_str.strftime("%Y-%m-%d %H:%M")
+            open_time = "-"
         
+        # Format close time
         close_time_str = "Open"
         if trade.close_time:
             if isinstance(trade.close_time, str):

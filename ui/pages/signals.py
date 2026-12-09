@@ -297,14 +297,21 @@ def render_signal_generator():
                 
                 st.divider()
                 
-                # Save signal option
-                col1, col2 = st.columns(2)
+                # Save signal and Execute Order options
+                col1, col2, col3 = st.columns([2, 1, 1])
                 
                 with col1:
                     save_signal = st.checkbox(
                         "💾 Save this signal to history",
                         value=True,
                         help="Store signal in database for tracking"
+                    )
+                
+                with col2:
+                    execute_btn = st.button(
+                        "⚡ Execute Order",
+                        type="primary",
+                        help="Place order based on this signal"
                     )
                 
                 if save_signal:
@@ -321,6 +328,46 @@ def render_signal_generator():
                     except Exception as e:
                         st.error(f"❌ Failed to save signal: {e}")
                         logger.error(f"Error saving signal: {e}")
+                
+                # Execute order from signal
+                if execute_btn:
+                    st.session_state.exec_symbol = symbol
+                    st.session_state.exec_order_type = custom_signal['signal']
+                    st.session_state.signal_confidence = custom_signal['confidence']
+                    
+                    # Show execution form for this signal
+                    with st.expander("📋 Order Form (Pre-filled from Signal)", expanded=True):
+                        st.info(
+                            f"**Order Details**\n"
+                            f"- Symbol: {symbol}\n"
+                            f"- Type: {custom_signal['signal']}\n"
+                            f"- Confidence: {custom_signal['confidence']:.1%}"
+                        )
+                        
+                        # Show execution page hint
+                        st.warning(
+                            "💡 **Tip**: For full order execution with risk management, "
+                            "go to the **⚡ Execution** page. "
+                            "Your order details have been pre-filled."
+                        )
+                        
+                        col_order1, col_order2 = st.columns(2)
+                        with col_order1:
+                            suggested_volume = st.number_input(
+                                "Volume (Lots)",
+                                value=0.1,
+                                min_value=0.01,
+                                step=0.01,
+                                format="%.2f"
+                            )
+                        
+                        with col_order2:
+                            suggested_price = st.number_input(
+                                "Entry Price (0 = Market)",
+                                value=0.0,
+                                step=0.0001,
+                                format="%.5f"
+                            )
             
             except Exception as e:
                 st.error(f"❌ Signal generation failed: {str(e)}")
@@ -366,17 +413,30 @@ def render_signal_history():
                 # Convert to dataframe
                 signals_data = []
                 for row in rows:
+                    # Handle datetime conversion safely
+                    created_at = row['created_at']
+                    if created_at:
+                        if isinstance(created_at, str):
+                            try:
+                                formatted_date = pd.Timestamp(created_at).strftime("%Y-%m-%d %H:%M:%S")
+                            except:
+                                formatted_date = str(created_at)
+                        else:
+                            formatted_date = created_at.strftime("%Y-%m-%d %H:%M:%S")
+                    else:
+                        formatted_date = "N/A"
+                    
                     signals_data.append({
                         "ID": row['id'],
                         "Symbol": row['symbol'],
                         "Signal": row['signal_type'],
                         "Confidence": f"{row['confidence']:.1%}",
-                        "Generated": datetime.fromisoformat(row['created_at']).strftime("%Y-%m-%d %H:%M:%S"),
+                        "Generated": formatted_date,
                         "Executed": "✅ Yes" if row['executed'] else "❌ No",
                     })
                 
                 df = pd.DataFrame(signals_data)
-                st.dataframe(df, use_container_width=True, hide_index=True)
+                st.dataframe(df, width='stretch', hide_index=True)
                 
                 # Statistics
                 st.markdown("---")
@@ -433,7 +493,7 @@ def render_signal_history():
                         })
                     
                     symbol_df = pd.DataFrame(symbol_df_data)
-                    st.dataframe(symbol_df, use_container_width=True, hide_index=True)
+                    st.dataframe(symbol_df, width='stretch', hide_index=True)
         
         except Exception as e:
             st.error(f"❌ Error loading signal history: {e}")

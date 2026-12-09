@@ -3,7 +3,7 @@ Test signal generation functionality
 """
 import sys
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from services.signal_service import SignalService
 from utils.logging import setup_logging

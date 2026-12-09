@@ -6,7 +6,7 @@ import sqlite3
 from pathlib import Path
 
 # Add current directory to path
-sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.account import Account, AccountRepository
 from services.account_service import AccountService

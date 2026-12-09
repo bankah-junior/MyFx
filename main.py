@@ -114,8 +114,8 @@ def main():
         signals_main()
     
     elif page == "⚡ Execution":
-        st.title("Order Execution")
-        st.info("Order execution will be implemented in Phase 3")
+        from ui.pages.execution import main as execution_main
+        execution_main()
 
 if __name__ == "__main__":
     try:

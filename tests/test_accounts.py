@@ -4,7 +4,7 @@ Run this to test account add/remove/sync operations without Streamlit
 """
 import sys
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from services.account_service import AccountService
 from core.account import AccountRepository

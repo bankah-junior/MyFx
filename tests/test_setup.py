@@ -4,7 +4,7 @@ Run this to test your installation before using the Streamlit app
 """
 import sys
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from database.db import db_manager
 from utils.logging import setup_logging

@@ -115,14 +115,22 @@ class TradeService:
         
         # Convert date filters to datetime for comparison
         if date_from:
-            # Parse string dates from trade objects for comparison
-            date_from_dt = pd.Timestamp(date_from).to_pydatetime()
-            trades = [t for t in trades if pd.Timestamp(t.open_time).to_pydatetime() >= date_from_dt]
+            # Ensure date_from is a datetime object
+            if isinstance(date_from, str):
+                date_from_dt = pd.Timestamp(date_from).to_pydatetime()
+            else:
+                date_from_dt = pd.Timestamp(date_from).to_pydatetime()
+            trades = [t for t in trades if t.open_time and t.open_time >= date_from_dt]
         
         if date_to:
-            # Parse string dates from trade objects for comparison
-            date_to_dt = pd.Timestamp(date_to).to_pydatetime()
-            trades = [t for t in trades if pd.Timestamp(t.open_time).to_pydatetime() <= date_to_dt]
+            # Ensure date_to is a datetime object
+            if isinstance(date_to, str):
+                date_to_dt = pd.Timestamp(date_to).to_pydatetime()
+            else:
+                date_to_dt = pd.Timestamp(date_to).to_pydatetime()
+            # Add 1 day to date_to to include all trades for that day
+            date_to_dt = pd.Timestamp(date_to_dt).to_pydatetime().replace(hour=23, minute=59, second=59)
+            trades = [t for t in trades if t.open_time and t.open_time <= date_to_dt]
         
         if min_profit is not None:
             trades = [t for t in trades if t.profit >= min_profit]
