@@ -284,17 +284,14 @@ def render_order_form():
         # Get credentials
         login, password = None, None
         
-        # Try to use saved credentials first
-        has_saved = AccountService.has_saved_credentials(selected_account.id)
-        
-        if has_saved:
-            creds = AccountService.get_credentials(selected_account.id)
-            if creds:
-                login = creds.get("login")
-                password = creds.get("password")
-        
-        if not login or not password:
-            col3.warning("⚠️ No saved credentials. Manual entry required in advanced section.")
+        # Saved login (password optional: terminal-linked accounts use MT5's saved login)
+        creds = AccountService.get_credentials(selected_account.id)
+        if creds:
+            login = creds.get("login")
+            password = creds.get("password")
+
+        if not login:
+            col3.warning("⚠️ This account has no MT5 login on record. Re-link it from Accounts → Quick Connect.")
         else:
             # Show confirmation dialog
             with st.container():

@@ -38,20 +38,75 @@ class Account:
     password_encrypted: Optional[str] = None  # Encrypted password
     created_at: Optional[datetime] = None
     last_sync: Optional[datetime] = None
-    
+    # Filled in when the account is detected from a running MT5 terminal
+    terminal_path: Optional[str] = None
+    account_name: Optional[str] = None
+    company: Optional[str] = None
+    currency: Optional[str] = None
+    trade_mode: Optional[int] = None  # 0 = demo, 1 = contest, 2 = real
+
+    @property
+    def mt5_login(self) -> Optional[int]:
+        """Login to use for MT5: the stored login, else the account number"""
+        if self.login:
+            return int(self.login)
+        if str(self.account_number).isdigit():
+            return int(self.account_number)
+        return None
+
+    @property
+    def is_terminal_linked(self) -> bool:
+        """True when the account was detected from a terminal (no password needed)"""
+        return bool(self.terminal_path)
+
+    @property
+    def mode_label(self) -> str:
+        return {0: "DEMO", 1: "CONTEST", 2: "REAL"}.get(self.trade_mode, "")
+
+    @classmethod
+    def from_row(cls, row) -> "Account":
+        keys = row.keys()
+
+        def col(name, default=None):
+            return row[name] if name in keys else default
+
+        return cls(
+            id=row['id'],
+            broker_id=row['broker_id'],
+            account_number=row['account_number'],
+            server=row['server'],
+            status=row['status'],
+            balance=row['balance'],
+            equity=row['equity'],
+            margin=row['margin'],
+            margin_free=row['margin_free'],
+            leverage=row['leverage'],
+            login=col('login'),
+            password_encrypted=col('password_encrypted'),
+            created_at=col('created_at'),
+            last_sync=col('last_sync'),
+            terminal_path=col('terminal_path'),
+            account_name=col('account_name'),
+            company=col('company'),
+            currency=col('currency'),
+            trade_mode=col('trade_mode'),
+        )
+
     def save(self) -> int:
         """Save account to database, returns account id"""
         with db_manager.get_connection() as conn:
             cursor = conn.cursor()
             try:
                 cursor.execute("""
-                    INSERT INTO accounts 
-                    (broker_id, account_number, server, status, balance, equity, margin, margin_free, leverage, login, password_encrypted)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO accounts
+                    (broker_id, account_number, server, status, balance, equity, margin, margin_free, leverage,
+                     login, password_encrypted, terminal_path, account_name, company, currency, trade_mode)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     self.broker_id, self.account_number, self.server,
                     self.status, self.balance, self.equity, self.margin, self.margin_free, self.leverage,
-                    self.login, self.password_encrypted
+                    self.login, self.password_encrypted,
+                    self.terminal_path, self.account_name, self.company, self.currency, self.trade_mode
                 ))
                 self.id = cursor.lastrowid
                 logger.info(f"Account {self.account_number} saved with id {self.id}")
@@ -69,11 +124,15 @@ class Account:
         with db_manager.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                UPDATE accounts 
-                SET status=?, balance=?, equity=?, margin=?, margin_free=?, leverage=?, last_sync=CURRENT_TIMESTAMP
+                UPDATE accounts
+                SET status=?, balance=?, equity=?, margin=?, margin_free=?, leverage=?,
+                    server=?, login=?, terminal_path=?, account_name=?, company=?, currency=?, trade_mode=?,
+                    last_sync=CURRENT_TIMESTAMP
                 WHERE id=?
             """, (
-                self.status, self.balance, self.equity, self.margin, self.margin_free, self.leverage, self.id
+                self.status, self.balance, self.equity, self.margin, self.margin_free, self.leverage,
+                self.server, self.login, self.terminal_path, self.account_name, self.company,
+                self.currency, self.trade_mode, self.id
             ))
             logger.info(f"Account {self.account_number} updated")
             return cursor.rowcount > 0
@@ -154,50 +213,16 @@ class AccountRepository:
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM accounts WHERE id=?", (account_id,))
             row = cursor.fetchone()
-            if not row:
-                return None
-            
-            return Account(
-                id=row['id'],
-                broker_id=row['broker_id'],
-                account_number=row['account_number'],
-                server=row['server'],
-                status=row['status'],
-                balance=row['balance'],
-                equity=row['equity'],
-                margin=row['margin'],
-                margin_free=row['margin_free'],
-                leverage=row['leverage'],
-                login=row['login'],
-                password_encrypted=row['password_encrypted'],
-            )
-    
+            return Account.from_row(row) if row else None
+
     @staticmethod
     def get_all() -> List[Account]:
         """Get all accounts"""
         with db_manager.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM accounts ORDER BY created_at DESC")
-            rows = cursor.fetchall()
-            
-            return [
-                Account(
-                    id=row['id'],
-                    broker_id=row['broker_id'],
-                    account_number=row['account_number'],
-                    server=row['server'],
-                    status=row['status'],
-                    balance=row['balance'],
-                    equity=row['equity'],
-                    margin=row['margin'],
-                    margin_free=row['margin_free'],
-                    leverage=row['leverage'],
-                    login=row['login'],
-                    password_encrypted=row['password_encrypted'],
-                )
-                for row in rows
-            ]
-    
+            return [Account.from_row(row) for row in cursor.fetchall()]
+
     @staticmethod
     def get_by_account_number(account_number: str) -> Optional[Account]:
         """Get account by account number"""
@@ -205,23 +230,19 @@ class AccountRepository:
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM accounts WHERE account_number=?", (account_number,))
             row = cursor.fetchone()
-            if not row:
-                return None
-            
-            return Account(
-                id=row['id'],
-                broker_id=row['broker_id'],
-                account_number=row['account_number'],
-                server=row['server'],
-                status=row['status'],
-                balance=row['balance'],
-                equity=row['equity'],
-                margin=row['margin'],
-                margin_free=row['margin_free'],
-                leverage=row['leverage'],
-                login=row['login'],
-                password_encrypted=row['password_encrypted'],
+            return Account.from_row(row) if row else None
+
+    @staticmethod
+    def get_by_login(login: int) -> Optional[Account]:
+        """Get account by MT5 login (stored login, or the account number)"""
+        with db_manager.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM accounts WHERE login=? OR account_number=? ORDER BY login IS NULL LIMIT 1",
+                (int(login), str(login)),
             )
+            row = cursor.fetchone()
+            return Account.from_row(row) if row else None
 
 class TradeRepository:
     """Repository for trade database operations"""

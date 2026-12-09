@@ -81,7 +81,12 @@ def setup_navigation():
         )
         
         st.divider()
-        
+
+        from ui.components.mt5_watcher import render_mt5_watcher
+        render_mt5_watcher()
+
+        st.divider()
+
         # About
         st.markdown("**Version**: 1.0.0")
         st.markdown("**Status**: Beta")

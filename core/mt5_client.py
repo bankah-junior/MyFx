@@ -24,20 +24,54 @@ class MT5Client:
         self.is_connected = False
         self._initialized = True
     
-    def initialize(self, login: int, password: str, server: str, timeout: int = 5000) -> bool:
-        """Initialize MT5 connection"""
+    def initialize(self, login: Optional[int] = None, password: Optional[str] = None,
+                   server: Optional[str] = None, timeout: int = 10000,
+                   path: Optional[str] = None) -> bool:
+        """
+        Initialize MT5 connection.
+
+        The password is optional: when it is left out, MT5 uses the password
+        saved in the terminal for that login. When no terminal path is given,
+        the path stored for this login (from MT5 detection) is used, so each
+        account connects to the terminal it lives in.
+        """
         try:
-            if not mt5.initialize(login=login, password=password, server=server, timeout=timeout):
+            if path is None and login:
+                path = self._stored_terminal_path(login)
+
+            kwargs: Dict[str, Any] = {"timeout": timeout}
+            if path:
+                kwargs["path"] = path
+            if login:
+                kwargs["login"] = int(login)
+            if password:
+                kwargs["password"] = password
+            if server:
+                kwargs["server"] = server
+
+            if not mt5.initialize(**kwargs):
                 error = mt5.last_error()
                 logger.error(f"MT5 initialization failed: {error}")
                 return False
-            
+
             self.is_connected = True
-            logger.info(f"MT5 initialized: Login={login}, Server={server}")
+            auth = "password" if password else "terminal-saved login"
+            logger.info(f"MT5 initialized: Login={login}, Server={server} ({auth})")
             return True
         except Exception as e:
             logger.error(f"MT5 initialization exception: {e}")
             return False
+
+    @staticmethod
+    def _stored_terminal_path(login: int) -> Optional[str]:
+        """Look up the terminal an account was detected in"""
+        try:
+            from core.account import AccountRepository
+            account = AccountRepository.get_by_login(int(login))
+            return account.terminal_path if account else None
+        except Exception as e:
+            logger.debug(f"No stored terminal path for {login}: {e}")
+            return None
     
     def shutdown(self) -> None:
         """Disconnect from MT5"""

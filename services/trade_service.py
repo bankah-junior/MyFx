@@ -15,7 +15,7 @@ class TradeService:
     """Service for managing trade history"""
     
     @staticmethod
-    def sync_trades(account_id: int, login: int, password: str, server: str, 
+    def sync_trades(account_id: int, login: int, password: Optional[str], server: str,
                    days_back: int = 90) -> int:
         """
         Sync trade history from MT5 to local database

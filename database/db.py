@@ -163,5 +163,22 @@ class DatabaseManager:
                     if "duplicate column name" not in str(e).lower():
                         logger.error(f"Failed to add password_encrypted column: {e}")
 
+            # Details read straight from the MT5 terminal (one-click detection)
+            detection_columns = {
+                "terminal_path": "TEXT",
+                "account_name": "TEXT",
+                "company": "TEXT",
+                "currency": "TEXT",
+                "trade_mode": "INTEGER",
+            }
+            for column, column_type in detection_columns.items():
+                if column not in columns:
+                    try:
+                        cursor.execute(f"ALTER TABLE accounts ADD COLUMN {column} {column_type}")
+                        logger.info(f"Added '{column}' column to accounts table")
+                    except Exception as e:
+                        if "duplicate column name" not in str(e).lower():
+                            logger.error(f"Failed to add {column} column: {e}")
+
 # Global database manager
 db_manager = DatabaseManager()

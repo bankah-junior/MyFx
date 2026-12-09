@@ -1,8 +1,9 @@
 """
 Account management service - handles account CRUD and MT5 integration
 """
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 from core.mt5_client import mt5_client
+from core.mt5_discovery import DetectedAccount
 from core.account import Account, AccountRepository
 from utils.logging import setup_logging
 from utils.encryption import CredentialManager
@@ -13,19 +14,76 @@ class AccountService:
     """Service for managing trading accounts"""
     
     @staticmethod
-    def add_account(broker_id: str, account_number: str, server: str, 
-                   login: int, password: str, save_credentials: bool = False) -> Optional[Account]:
+    def link_detected_account(detected: DetectedAccount,
+                              import_days: int = 0) -> Tuple[Optional[Account], bool, int]:
         """
-        Add a new trading account
-        
+        Add (or refresh) an account detected from a running MT5 terminal.
+
+        No password is stored: later connections reuse the login saved in that
+        terminal. Optionally imports trade history in the same step.
+
+        Returns:
+            (account, created, trades_imported)
+        """
+        existing = AccountRepository.get_by_login(detected.login)
+        created = existing is None
+
+        account = existing or Account(
+            broker_id=detected.broker_id,
+            account_number=str(detected.login),
+            server=detected.server,
+        )
+        account.server = detected.server
+        account.login = detected.login
+        account.status = "active"
+        account.balance = detected.balance
+        account.equity = detected.equity
+        account.margin = detected.margin
+        account.margin_free = detected.margin_free
+        account.leverage = detected.leverage
+        account.terminal_path = detected.terminal_path
+        account.account_name = detected.name
+        account.company = detected.company
+        account.currency = detected.currency
+        account.trade_mode = detected.trade_mode
+
+        try:
+            if created:
+                account.save()
+                logger.info(f"Linked new account {account.account_number} from terminal {detected.terminal_name}")
+            account.update()  # also stamps last_sync
+        except Exception as e:
+            logger.error(f"Failed to link detected account {detected.login}: {e}")
+            return None, False, 0
+
+        trades_imported = 0
+        if import_days > 0:
+            from services.trade_service import TradeService
+            trades_imported = TradeService.sync_trades(
+                account_id=account.id,
+                login=detected.login,
+                password=None,
+                server=detected.server,
+                days_back=import_days,
+            )
+        return account, created, trades_imported
+
+    @staticmethod
+    def add_account(broker_id: str, account_number: str, server: str,
+                   login: int, password: Optional[str] = None,
+                   save_credentials: bool = False) -> Optional[Account]:
+        """
+        Add a new trading account manually
+
         Args:
             broker_id: Broker identifier
             account_number: MT5 account number
             server: MT5 server address
             login: MT5 login
-            password: MT5 password
+            password: MT5 password. Optional: when left out, MT5 uses the
+                password saved in the terminal for this login.
             save_credentials: Whether to save credentials for later use
-        
+
         Returns:
             Account object if successful, None otherwise
         """
@@ -43,7 +101,7 @@ class AccountService:
         
         # Encrypt password if saving credentials
         encrypted_password = None
-        if save_credentials:
+        if save_credentials and password:
             try:
                 encrypted_password = CredentialManager.encrypt_password(password)
             except Exception as e:
@@ -55,14 +113,16 @@ class AccountService:
             broker_id=broker_id,
             account_number=account_number,
             server=server,
-            login=login if save_credentials else None,
+            login=login,
             password_encrypted=encrypted_password,
             balance=account_info.get("balance", 0),
             equity=account_info.get("equity", 0),
             margin=account_info.get("margin", 0),
             margin_free=account_info.get("margin_free", 0),
             leverage=account_info.get("leverage", 100),
-            status="active"
+            status="active",
+            currency=account_info.get("currency"),
+            trade_mode=account_info.get("trading_mode"),
         )
         
         try:
@@ -91,8 +151,9 @@ class AccountService:
         return False
     
     @staticmethod
-    def sync_account_balance(account_id: int, login: int, password: str, server: str) -> bool:
-        """Update account balance and equity from MT5"""
+    def sync_account_balance(account_id: int, login: int, password: Optional[str] = None,
+                             server: Optional[str] = None) -> bool:
+        """Update account balance and equity from MT5 (password optional)"""
         if not mt5_client.initialize(login, password, server):
             logger.error(f"Failed to connect for account {account_id}")
             return False
@@ -126,22 +187,42 @@ class AccountService:
         return AccountRepository.get_all()
     
     @staticmethod
+    def refresh_balance(account_id: int) -> bool:
+        """Refresh an account's balance from MT5 using its saved login (no typing)"""
+        creds = AccountService.get_credentials(account_id)
+        if not creds:
+            return False
+        return AccountService.sync_account_balance(
+            account_id, creds["login"], creds["password"], creds["server"]
+        )
+
+    @staticmethod
     def get_credentials(account_id: int) -> Optional[Dict[str, Any]]:
-        """Get decrypted credentials for an account"""
+        """
+        Get connection details for an account.
+
+        "password" is the decrypted saved password, or None when no password
+        is stored. With None, MT5 uses the password saved in the terminal, so
+        terminal-linked accounts never need one. Returns None only when the
+        account's MT5 login is unknown.
+        """
         account = AccountRepository.get_by_id(account_id)
-        if not account or not account.password_encrypted or not account.login:
+        if not account or not account.mt5_login:
             return None
-        
-        try:
-            password = CredentialManager.decrypt_password(account.password_encrypted)
-            return {
-                "login": account.login,
-                "password": password,
-                "server": account.server
-            }
-        except Exception as e:
-            logger.error(f"Failed to decrypt credentials for account {account_id}: {e}")
-            return None
+
+        password = None
+        if account.password_encrypted:
+            try:
+                password = CredentialManager.decrypt_password(account.password_encrypted)
+            except Exception as e:
+                logger.error(f"Failed to decrypt credentials for account {account_id}: {e}")
+
+        return {
+            "login": account.mt5_login,
+            "password": password,
+            "server": account.server,
+            "terminal_path": account.terminal_path,
+        }
     
     @staticmethod
     def has_saved_credentials(account_id: int) -> bool:
