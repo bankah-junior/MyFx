@@ -226,7 +226,7 @@ This platform is for educational and personal use only. Trading forex and CFDs c
 
 ## License
 
-Personal project, not for commercial use.
+Released under the [MIT License](LICENSE). The software comes with no warranty: you are responsible for any trades it places.
 
 ---
 
